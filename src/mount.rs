@@ -113,8 +113,9 @@ impl Shared {
         }
         self.exit_code = 1;
         // Empty `known`: the file must carry every object of the tree, since
-        // another writer may garbage-collect what we uploaded.
-        let snap = match self.tree.snapshot(&HashSet::new()) {
+        // another writer may garbage-collect what we uploaded. Uncapped: an
+        // object too large for DNS must not cost the user all unsaved work.
+        let snap = match self.tree.snapshot_uncapped(&HashSet::new()) {
             Ok(s) => s,
             Err(e) => {
                 error!("cannot save unsaved changes: {e}");
@@ -875,19 +876,100 @@ mod tests {
         assert!(recovery::pending(dir.path(), ZONE).is_none());
     }
 
+    /// A directory refuses the entry that would make its object too large
+    /// (ENOSPC at create time); everything else keeps committing.
     #[test]
     #[ignore]
     fn too_large_dir_is_enospc() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
         let mut sh = mount(false, false, dir.path());
-        for i in 0..2000 {
-            sh.tree.op_create(1, OsStr::new(&format!("{:040}", i)), 0o644, 0, 1000, 1000).unwrap();
-        }
-        let e = flush_now(&mut sh).unwrap_err();
-        assert_eq!(e.errno(), ENOSPC);
-        assert!(sh.unsaved());
+        let name = |i: usize| format!("{i:05}{}", "n".repeat(250));
+        let mut n = 0;
+        let err = loop {
+            match sh.tree.op_create(1, OsStr::new(&name(n)), 0o644, 0, 1000, 1000) {
+                Ok(_) => n += 1,
+                Err(e) => break e,
+            }
+            assert!(n < 5000);
+        };
+        assert_eq!(err, ENOSPC);
+        flush_now(&mut sh).unwrap();
+        sh.tree.op_unlink(1, OsStr::new(&name(0)), 1000, 1000).unwrap();
+        let sub = sh.tree.op_mkdir(1, OsStr::new("sub"), 0o755, 0, 1000, 1000).unwrap().ino;
+        write_file(&mut sh.tree, sub, "f", b"still committing");
+        flush_now(&mut sh).unwrap();
+        assert!(!sh.unsaved());
         sh.backend.close().unwrap();
+        let ro = mount(true, false, dir.path());
+        assert_eq!(ro.tree.op_readdir(1, 0).unwrap().len(), 2 + n);
+        assert_eq!(read_file(&ro.tree, &["sub", "f"]).unwrap(), b"still committing");
+    }
+
+    /// A file can grow to MAX_FILE_BYTES (its object, the largest a file can
+    /// have, is uploaded and committed); a write past that is EFBIG and the
+    /// mount keeps committing other changes.
+    #[test]
+    #[ignore]
+    fn file_size_limit_is_efbig_and_mount_keeps_committing() {
+        use crate::fs::MAX_FILE_BYTES;
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sh = mount(false, false, dir.path());
+        let f = write_file(&mut sh.tree, 1, "big", b"start");
+        assert_eq!(sh.tree.op_write(f, MAX_FILE_BYTES - 3, b"end"), Ok(3));
+        assert_eq!(sh.tree.op_write(f, MAX_FILE_BYTES, b"x"), Err(EFBIG));
+        flush_now(&mut sh).unwrap();
+        write_file(&mut sh.tree, 1, "other", b"after the big one");
+        flush_now(&mut sh).unwrap();
+        assert!(!sh.unsaved());
+        sh.backend.close().unwrap();
+        let ro = mount(true, false, dir.path());
+        let big = read_file(&ro.tree, &["big"]).unwrap();
+        assert_eq!(big.len() as u64, MAX_FILE_BYTES);
+        assert!(big.starts_with(b"start") && big.ends_with(b"end"));
+        assert_eq!(read_file(&ro.tree, &["other"]).unwrap(), b"after the big one");
+    }
+
+    /// Backstop: an object over the size limit (injected through a tree
+    /// built directly) makes commits fail, but the recovery file is still
+    /// written and extractable; applying it fails and refuses the mount.
+    #[test]
+    #[ignore]
+    fn oversized_object_still_goes_to_recovery_file() {
+        use dnsfs_rs::store::{encode_object, encode_object_uncapped, Meta, Object, MAX_OBJECT_BYTES};
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sh = mount(false, false, dir.path());
+        let meta = Meta { mode: 0o755, uid: 1000, gid: 1000, atime: (1, 0), mtime: (1, 0), ctime: (1, 0) };
+        let empty = encode_object(&Object::File { v: 1, meta: meta.clone(), size: 0, chunks: vec![] }).unwrap();
+        let entries = (0..2000).map(|i| (format!("{i:040}"), empty.id.hash.clone())).collect();
+        let root = encode_object_uncapped(&Object::Dir { v: 1, meta, entries }).unwrap();
+        assert!(root.bytes.len() > MAX_OBJECT_BYTES);
+        let store = BlobStore {
+            blobs: [(empty.id.clone(), empty.bytes.clone()), (root.id.clone(), root.bytes.clone())].into_iter().collect(),
+        };
+        sh.tree = TreeFilesystem::from_objects(&root.id.hash, &store).unwrap();
+        sh.tree.op_setattr(1, Some(0o700), None, None, None, None, None, None, 1000, 1000).unwrap();
+        assert_eq!(flush_now(&mut sh).unwrap_err().errno(), ENOSPC);
+        let path = sh.save_recovery().expect("recovery file written");
+        assert_eq!(sh.exit_code, 1);
+        let base = sh.backend.committed.clone();
+        sh.backend.close().unwrap();
+
+        let f = recovery::read(&path).unwrap();
+        let out = dir.path().join("out");
+        recovery::extract(&f, &client(), &out).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2000);
+
+        let err = open_and_prepare(client(), ZONE, Access::ReadWrite { force: false }, LEASE, dir.path().to_path_buf())
+            .err()
+            .expect("mount must be refused");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("over the 64000-byte limit"), "{err}");
+        assert!(path.exists(), "recovery file stays");
+        assert!(client().get_txt("_lock").unwrap().is_none(), "lease released");
+        assert_eq!(root_in_zone(), base, "zone unchanged");
     }
 
     #[test]

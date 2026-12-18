@@ -9,15 +9,15 @@ use std::path::Path;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use libc::c_int;
-use libc::{EACCES, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
+use libc::{EACCES, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM};
 use libc::{O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE};
 use std::time::{SystemTime, Duration};
 use fuser::{TimeOrNow, FileAttr, FileType};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::UNIX_EPOCH;
 use dnsfs_rs::store::{
-    chunk_data, decode_chunk, decode_object, encode_object, Blob, BlobId, BlobStore, Hash, Kind,
-    Meta, Object, Snapshot, StoreError, CHUNK_SIZE,
+    chunk_data, decode_chunk, decode_object, encode_object, encode_object_uncapped, Blob, BlobId, BlobStore, Hash,
+    Kind, Meta, Object, Snapshot, StoreError, CHUNK_SIZE, MAX_OBJECT_BYTES,
 };
 
 const FILE_HANDLE_READ_BIT: u64 = 1 << 63;
@@ -160,8 +160,18 @@ impl TreeFilesystem {
     /// After `StoreError::TooLarge`, `too_large_dir()` says whether a directory
     /// (else a file) was too large.
     pub fn snapshot(&mut self, known: &HashSet<BlobId>) -> Result<Snapshot, StoreError> {
+        self.snapshot_with(known, true)
+    }
+
+    /// `snapshot` without the object size limit, for recovery files only: the
+    /// result may hold objects that cannot be uploaded. Never commit it.
+    pub fn snapshot_uncapped(&mut self, known: &HashSet<BlobId>) -> Result<Snapshot, StoreError> {
+        self.snapshot_with(known, false)
+    }
+
+    fn snapshot_with(&mut self, known: &HashSet<BlobId>, capped: bool) -> Result<Snapshot, StoreError> {
         self.too_large_dir = None;
-        let mut acc = SnapAcc { known, reachable: HashSet::new(), new_blobs: Vec::new() };
+        let mut acc = SnapAcc { known, reachable: HashSet::new(), new_blobs: Vec::new(), capped };
         let root = self.snap_node(ROOT_INO, &mut acc)?;
         Ok(Snapshot { root, reachable: acc.reachable, new_blobs: acc.new_blobs })
     }
@@ -218,7 +228,8 @@ impl TreeFilesystem {
             }
         }
         let is_dir = matches!(obj, Object::Dir { .. });
-        let blob = encode_object(&obj).inspect_err(|e| {
+        let encode = if acc.capped { encode_object } else { encode_object_uncapped };
+        let blob = encode(&obj).inspect_err(|e| {
             if matches!(e, StoreError::TooLarge(_)) {
                 self.too_large_dir = Some(is_dir);
             }
@@ -273,9 +284,24 @@ pub struct StatfsValues {
 const STATFS_BLOCKS: u64 = 1 << 20; // 8 GiB at 8 KiB blocks
 const STATFS_FILES: u64 = 1 << 20;
 const NAME_MAX: usize = 255;
-/// Refuse writes/truncates beyond this (keeps a stray huge offset from
-/// allocating memory; such a file could never be committed anyway).
-const MAX_FILE_BYTES: u64 = 1 << 30;
+/// Room left in an object for everything but its chunk list / entries: kind,
+/// version, mode, uid, gid, three timestamps and size at their longest are
+/// about 200 bytes of JSON; 512 leaves a margin.
+const OBJECT_META_MARGIN: usize = 512;
+/// JSON cost of one chunk hash in a file object: `"<32 hex>",`.
+const CHUNK_REF_BYTES: usize = 32 + 3;
+/// Most chunks a file object can list and still fit in `MAX_OBJECT_BYTES`.
+const MAX_FILE_CHUNKS: usize = (MAX_OBJECT_BYTES - OBJECT_META_MARGIN) / CHUNK_REF_BYTES;
+/// Largest file (about 14.8 MB): its object is guaranteed to fit. Writes
+/// and truncates beyond it fail with EFBIG.
+pub const MAX_FILE_BYTES: u64 = (MAX_FILE_CHUNKS * CHUNK_SIZE) as u64;
+/// Longest symlink target (PATH_MAX); longer is ENAMETOOLONG.
+const SYMLINK_MAX: usize = 4096;
+
+/// JSON cost of one directory entry: `"<escaped name>":"<32 hex>",`.
+fn dir_entry_bytes(name: &str) -> usize {
+    serde_json::to_string(name).map_or(usize::MAX / 2, |q| q.len()) + 1 + 34 + 1
+}
 
 /// One `readdir` entry: (ino, offset of the *next* entry, kind, name).
 pub type DirEntry = (u64, i64, FileType, String);
@@ -453,11 +479,30 @@ impl TreeFilesystem {
         Ok(())
     }
 
+    /// ENOSPC unless directory `dir` still fits in one object after adding an
+    /// entry `name` in place of the entries `replacing` (conservative estimate).
+    fn check_dir_room(&self, dir: u64, name: &str, replacing: &[u64]) -> Result<(), c_int> {
+        let d = self.get_inode(dir).ok_or(ENOENT)?;
+        let mut total = OBJECT_META_MARGIN + dir_entry_bytes(name);
+        for c in d.contents() {
+            if !replacing.contains(c) {
+                if let Some(n) = self.get_inode(*c) {
+                    total += dir_entry_bytes(n.name());
+                }
+            }
+        }
+        if total > MAX_OBJECT_BYTES {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
     /// Create a node of `kind` under `parent`: all checks, insert, parent
     /// mtime/ctime, dirty marking. Returns the new attributes.
     fn make_node(&mut self, parent: u64, name: &OsStr, kind: FileType, perm: u16, uid: u32, gid: u32, data: &[u8]) -> Result<FileAttr, c_int> {
         let parent_path = self.writable_dir(parent, uid, gid)?;
         self.check_new_name(parent, name)?;
+        self.check_dir_room(parent, &name.to_string_lossy(), &[])?;
         let path = Path::new(&parent_path).join(name).to_string_lossy().to_string();
         let ino = self.insert_new(path, kind, perm, uid, gid, parent, data);
         self.touch(parent);
@@ -684,6 +729,9 @@ impl TreeFilesystem {
         if target.is_empty() {
             return Err(ENOENT);
         }
+        if target.len() > SYMLINK_MAX {
+            return Err(ENAMETOOLONG);
+        }
         self.make_node(parent, name, FileType::Symlink, 0o777, uid, gid, target)
     }
 
@@ -778,7 +826,10 @@ impl TreeFilesystem {
         if src_is_dir && self.is_within(new_parent, src) {
             return Err(EINVAL);
         }
-        if let Some(dst) = self.find_child(new_parent, new_name) {
+        let existing = self.find_child(new_parent, new_name);
+        let replacing: Vec<u64> = existing.into_iter().chain((parent == new_parent).then_some(src)).collect();
+        self.check_dir_room(new_parent, &new_s, &replacing)?;
+        if let Some(dst) = existing {
             if dst == src {
                 return Ok(());
             }
@@ -863,6 +914,8 @@ struct SnapAcc<'a> {
     known: &'a HashSet<BlobId>,
     reachable: HashSet<BlobId>,
     new_blobs: Vec<Blob>,
+    /// Enforce `MAX_OBJECT_BYTES` (false only for recovery snapshots).
+    capped: bool,
 }
 
 impl SnapAcc<'_> {
@@ -1355,6 +1408,97 @@ mod tests {
         assert_eq!(s.bsize, 8192);
         assert_eq!(s.namelen, 255);
         assert!(s.blocks >= s.bfree && s.bfree >= s.bavail);
+    }
+
+    /// A file can grow to MAX_FILE_BYTES, and its object still encodes;
+    /// past that, writes and truncates fail with EFBIG at once.
+    #[test]
+    fn file_size_limit_is_enforced_at_write_time() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let f = fs.op_create(1, OsStr::new("f"), 0o644, 0, 1000, 1000).unwrap().ino;
+        assert_eq!(fs.op_write(f, 16 << 20, b"x"), Err(libc::EFBIG));
+        assert_eq!(fs.op_truncate(f, 16 << 20), Err(libc::EFBIG));
+        assert_eq!(fs.op_write(f, MAX_FILE_BYTES - 1, b"x"), Ok(1));
+        assert_eq!(fs.op_write(f, MAX_FILE_BYTES, b"x"), Err(libc::EFBIG));
+        assert_eq!(fs.op_write(f, MAX_FILE_BYTES - 1, b"xy"), Err(libc::EFBIG));
+        assert_eq!(fs.op_truncate(f, MAX_FILE_BYTES + 1), Err(libc::EFBIG));
+        assert_eq!(fs.get_inode(f).unwrap().attrs().size, MAX_FILE_BYTES);
+        // extreme metadata makes the object as large as it gets
+        let mut a = *fs.get_inode(f).unwrap().attrs();
+        a.uid = u32::MAX;
+        a.gid = u32::MAX;
+        a.perm = 0o7777;
+        a.atime = UNIX_EPOCH - Duration::from_secs(i64::MAX as u64 / 2);
+        a.mtime = a.atime;
+        a.ctime = a.atime;
+        fs.get_inode_mut(f).unwrap().set_attrs(a);
+        fs.mark_dirty(f);
+        let snap = fs.snapshot(&HashSet::new()).expect("a maximum-size file fits");
+        let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
+        assert_eq!(dump(&loaded)["/f"].content.len() as u64, MAX_FILE_BYTES);
+    }
+
+    /// Creating an entry that would push a directory object past the size
+    /// limit fails with ENOSPC; the directory stays committable.
+    #[test]
+    fn dir_entry_budget_is_enforced_at_create_time() {
+        for name_char in ['n', '\u{1}'] {
+            let mut fs = TreeFilesystem::empty(1000, 1000);
+            let d = fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).unwrap().ino;
+            let name = |i: usize, c: char| format!("{i:05}{}", c.to_string().repeat(250));
+            let mut n = 0;
+            let err = loop {
+                match fs.op_create(d, OsStr::new(&name(n, name_char)), 0o644, 0, 1000, 1000) {
+                    Ok(_) => n += 1,
+                    Err(e) => break e,
+                }
+                assert!(n < 5000, "no ENOSPC after {n} entries");
+            };
+            assert_eq!(err, libc::ENOSPC);
+            assert!(n > 0);
+            assert_eq!(fs.get_inode(d).unwrap().contents().len(), n);
+            // the other entry kinds and renames into the full dir are refused too
+            assert_eq!(fs.op_mkdir(d, OsStr::new(&name(n, name_char)), 0o755, 0, 1000, 1000).map(|_| ()), Err(libc::ENOSPC));
+            assert_eq!(fs.op_symlink(d, OsStr::new(&name(n, name_char)), Path::new("t"), 1000, 1000).map(|_| ()), Err(libc::ENOSPC));
+            fs.op_create(1, OsStr::new("outside"), 0o644, 0, 1000, 1000).unwrap();
+            assert_eq!(fs.op_rename(1, OsStr::new("outside"), d, OsStr::new(&name(n, name_char)), 1000, 1000), Err(libc::ENOSPC));
+            // replacing an entry, or renaming inside the dir to a name of the same length, is fine
+            assert_eq!(fs.op_rename(1, OsStr::new("outside"), d, OsStr::new(&name(0, name_char)), 1000, 1000), Ok(()));
+            assert_eq!(fs.op_rename(d, OsStr::new(&name(1, name_char)), d, OsStr::new(&name(n, name_char)), 1000, 1000), Ok(()));
+            fs.snapshot(&HashSet::new()).expect("the full directory still encodes");
+            // removing an entry makes room again
+            fs.op_unlink(d, OsStr::new(&name(2, name_char)), 1000, 1000).unwrap();
+            fs.op_create(d, OsStr::new(&name(2, name_char)), 0o644, 0, 1000, 1000).unwrap();
+            fs.snapshot(&HashSet::new()).unwrap();
+        }
+    }
+
+    #[test]
+    fn overlong_symlink_target_is_enametoolong() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let long = "a".repeat(SYMLINK_MAX + 1);
+        assert_eq!(fs.op_symlink(1, OsStr::new("l"), Path::new(&long), 1000, 1000).map(|_| ()), Err(libc::ENAMETOOLONG));
+        let ok = "a".repeat(SYMLINK_MAX);
+        assert_eq!(fs.op_symlink(1, OsStr::new("l"), Path::new(&ok), 1000, 1000).unwrap().size, SYMLINK_MAX as u64);
+    }
+
+    /// The recovery backstop: a tree holding an object over the limit (built
+    /// directly, bypassing the checks) still snapshots without the cap.
+    #[test]
+    fn uncapped_snapshot_encodes_oversized_objects() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        for i in 0..2000 {
+            add_file(&mut fs, 1, &format!("{:040}", i), b"", 0o644);
+        }
+        assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
+        let snap = fs.snapshot_uncapped(&HashSet::new()).unwrap();
+        let root = snap.new_blobs.iter().find(|b| b.id.hash == snap.root).unwrap();
+        assert!(root.bytes.len() > dnsfs_rs::store::MAX_OBJECT_BYTES);
+        let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
+        assert_eq!(loaded.get_inode(1).unwrap().contents().len(), 2000);
+        // and the capped snapshot still refuses it afterwards
+        fs.mark_dirty(1);
+        assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
     }
 
     #[test]

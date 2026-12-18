@@ -155,10 +155,17 @@ pub fn decode_chunk(b: &Blob) -> Result<Vec<u8>, StoreError> {
 }
 
 pub fn encode_object(o: &Object) -> Result<Blob, StoreError> {
-    let json = serde_json::to_vec(o).map_err(|e| StoreError::Decode(e.to_string()))?;
-    if json.len() > MAX_OBJECT_BYTES {
-        return Err(StoreError::TooLarge(json.len()));
+    let b = encode_object_uncapped(o)?;
+    if b.bytes.len() > MAX_OBJECT_BYTES {
+        return Err(StoreError::TooLarge(b.bytes.len()));
     }
+    Ok(b)
+}
+
+/// `encode_object` without the size limit. Only for recovery files, which
+/// must hold the unsaved tree even if an object cannot be stored in DNS.
+pub fn encode_object_uncapped(o: &Object) -> Result<Blob, StoreError> {
+    let json = serde_json::to_vec(o).map_err(|e| StoreError::Decode(e.to_string()))?;
     Ok(make_blob(Kind::Node, json))
 }
 

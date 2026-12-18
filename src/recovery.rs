@@ -20,7 +20,7 @@ use crate::backend::{Backend, CommitError, MountError, RootValue, State};
 use crate::dns::DnsClient;
 use crate::store::{
     decode_chunk, decode_object, hash_bytes, join_txt, record_name, Blob, BlobId, Hash, Kind, Object, Snapshot,
-    StoreError,
+    StoreError, MAX_OBJECT_BYTES,
 };
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -270,6 +270,14 @@ pub fn apply(b: &mut Backend, path: &Path) -> Result<Applied, CommitError> {
         // An earlier commit with an unknown outcome did land.
         info!("recovery file {}: its root is already committed", path.display());
     } else {
+        if let Some(big) = blobs.iter().find(|b| b.bytes.len() > MAX_OBJECT_BYTES) {
+            return Err(invalid(format!(
+                "object {} is {} bytes, over the {MAX_OBJECT_BYTES}-byte limit for DNS",
+                record_name(&big.id),
+                big.bytes.len()
+            ))
+            .into());
+        }
         check_complete(&f.new_root, &blobs, &b.known)?;
         let snap = Snapshot {
             root: f.new_root.clone(),
