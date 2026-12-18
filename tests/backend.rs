@@ -1,0 +1,335 @@
+//! Integration tests for `dnsfs_rs::backend` and `dnsfs_rs::recovery`
+//! against the BIND test server.
+//!
+//!     cargo test --test backend -- --ignored --test-threads=1
+
+mod common;
+
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use common::{client, reset_zone, ZONE};
+use dnsfs_rs::backend::{Access, Backend, CommitError, MountError, RootValue, State};
+use dnsfs_rs::dns::{Op, Update};
+use dnsfs_rs::recovery::{self, Applied, RecoveryFile};
+use dnsfs_rs::store::{
+    chunk_data, decode_object, encode_object, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore,
+    Hash, Kind, Meta, Object, Snapshot,
+};
+
+const TTL: Duration = Duration::from_secs(60);
+
+fn meta(mode: u16) -> Meta {
+    Meta { mode, uid: 1000, gid: 1000, atime: (1, 0), mtime: (1_700_000_000, 0), ctime: (1, 0) }
+}
+
+/// A tiny tree description: files, symlinks and subdirectories.
+enum T<'a> {
+    File(&'a [u8]),
+    Link(&'a str),
+    Dir(Vec<(&'a str, T<'a>)>),
+}
+
+/// Encode `t`; every blob goes to `all`, returns the node hash.
+fn encode(t: &T, all: &mut Vec<Blob>) -> Hash {
+    let obj = match t {
+        T::File(data) => {
+            let chunks = chunk_data(data);
+            let hs = chunks.iter().map(|c| c.id.hash.clone()).collect();
+            all.extend(chunks);
+            Object::File { v: 1, meta: meta(0o640), size: data.len() as u64, chunks: hs }
+        }
+        T::Link(target) => Object::Symlink { v: 1, meta: meta(0o777), target: target.to_string() },
+        T::Dir(entries) => {
+            let mut e = BTreeMap::new();
+            for (name, child) in entries {
+                e.insert(name.to_string(), encode(child, all));
+            }
+            Object::Dir { v: 1, meta: meta(0o755), entries: e }
+        }
+    };
+    let b = encode_object(&obj).unwrap();
+    let h = b.id.hash.clone();
+    all.push(b);
+    h
+}
+
+/// Snapshot of `t` relative to `known` (like `TreeFilesystem::snapshot`).
+fn snap(t: &T, known: &HashSet<BlobId>) -> Snapshot {
+    let mut all = Vec::new();
+    let root = encode(t, &mut all);
+    let reachable: HashSet<BlobId> = all.iter().map(|b| b.id.clone()).collect();
+    let mut seen = HashSet::new();
+    let new_blobs = all.into_iter().filter(|b| !known.contains(&b.id) && seen.insert(b.id.clone())).collect();
+    Snapshot { root, reachable, new_blobs }
+}
+
+fn rw(force: bool) -> (Backend, Hash, BlobStore) {
+    Backend::open(client(), ZONE, Access::ReadWrite { force }, TTL).expect("open read-write")
+}
+
+fn ro() -> (Backend, Hash, BlobStore) {
+    Backend::open(client(), ZONE, Access::ReadOnly, TTL).expect("open read-only")
+}
+
+fn root_in_zone() -> Option<RootValue> {
+    client().get_txt("_root").unwrap().as_ref().and_then(RootValue::parse)
+}
+
+fn blob_ids_in_zone() -> HashSet<BlobId> {
+    client().axfr().unwrap().keys().filter_map(|n| parse_record_name(n)).collect()
+}
+
+#[test]
+#[ignore]
+fn open_empty_zone_does_mkfs() {
+    let c = client();
+    reset_zone(&c);
+    match Backend::open(client(), ZONE, Access::ReadOnly, TTL) {
+        Err(MountError::EmptyReadOnly) => {}
+        Err(e) => panic!("expected EmptyReadOnly, got {e}"),
+        Ok(_) => panic!("read-only open of an empty zone succeeded"),
+    }
+
+    let (mut b, root, store) = rw(false);
+    assert_eq!(b.state, State::Writable);
+    assert_eq!(root_in_zone(), Some(RootValue { root: root.clone(), generation: 1 }));
+    assert_eq!(b.committed, root_in_zone());
+    let id = BlobId { kind: Kind::Node, hash: root.clone() };
+    match decode_object(&store.get(&id).unwrap()).unwrap() {
+        Object::Dir { meta, entries, .. } => {
+            assert_eq!(meta.mode, 0o755);
+            assert!(entries.is_empty());
+        }
+        o => panic!("root is not a dir: {o:?}"),
+    }
+    assert_eq!(blob_ids_in_zone(), HashSet::from([id.clone()]));
+    assert!(b.known.contains(&id));
+    // The lease is held while open...
+    assert!(matches!(Backend::open(client(), ZONE, Access::ReadWrite { force: false }, TTL), Err(MountError::Lease(_))));
+    // ...and a read-only open works alongside.
+    let (r, rroot, _) = ro();
+    assert_eq!(rroot, root);
+    assert_eq!(r.state, State::ReadOnly);
+    b.close().unwrap();
+    assert!(c.get_txt("_lock").unwrap().is_none());
+}
+
+#[test]
+#[ignore]
+fn commit_then_reopen_sees_tree() {
+    reset_zone(&client());
+    let (mut b, _, _) = rw(false);
+    let big = vec![7u8; 20_000]; // three chunks, two identical
+    let tree = T::Dir(vec![
+        ("hello", T::File(b"hello world")),
+        ("big", T::File(&big)),
+        ("sub", T::Dir(vec![("link", T::Link("../hello"))])),
+    ]);
+    let s = snap(&tree, &b.known);
+    b.commit(&s).unwrap();
+    assert_eq!(b.committed, Some(RootValue { root: s.root.clone(), generation: 2 }));
+    assert!(s.reachable.is_subset(&b.known));
+    b.renew_lease().unwrap();
+    // Unchanged root: no new generation.
+    b.commit(&snap(&tree, &b.known)).unwrap();
+    assert_eq!(root_in_zone().unwrap().generation, 2);
+    b.close().unwrap();
+
+    let (r, root, store) = ro();
+    assert_eq!(root, s.root);
+    assert_eq!(r.committed.as_ref().map(|c| c.generation), Some(2));
+    for id in &s.reachable {
+        assert!(store.blobs.contains_key(id), "missing {}", record_name(id));
+    }
+    for blob in &s.new_blobs {
+        assert_eq!(store.get(&blob.id).unwrap().bytes, blob.bytes);
+    }
+}
+
+#[test]
+#[ignore]
+fn commit_after_foreign_root_change_is_lease_lost() {
+    reset_zone(&client());
+    // A forced second mount takes over and commits.
+    let (mut a, _, _) = rw(false);
+    let (mut other, _, _) = rw(true);
+    let theirs = snap(&T::Dir(vec![("theirs", T::File(b"B"))]), &other.known);
+    other.commit(&theirs).unwrap();
+    let before_blobs = blob_ids_in_zone();
+    let before_root = root_in_zone();
+
+    let ours = snap(&T::Dir(vec![("ours", T::File(b"A"))]), &a.known);
+    assert!(matches!(a.commit(&ours), Err(CommitError::LeaseLost)));
+    assert_eq!(a.state, State::LeaseLost);
+    assert_eq!(root_in_zone(), before_root);
+    assert_eq!(blob_ids_in_zone(), before_blobs, "uploads must carry the lease prerequisite");
+    assert!(matches!(a.commit(&ours), Err(CommitError::LeaseLost)));
+    assert!(matches!(a.gc(&HashSet::new()), Err(CommitError::LeaseLost)));
+    assert!(matches!(a.renew_lease(), Err(CommitError::LeaseLost)));
+    assert_eq!(blob_ids_in_zone(), before_blobs);
+
+    // `_root` swapped behind our back while we still hold `_lock`:
+    // uploads land, the commit message itself fails, `_root` is untouched.
+    let foreign = RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 99 };
+    client()
+        .update(&Update {
+            prereqs: vec![],
+            ops: vec![
+                Op::DeleteRrset { name: "_root".into() },
+                Op::AddTxt { name: "_root".into(), value: foreign.to_txt(), ttl: 0 },
+            ],
+        })
+        .unwrap();
+    assert!(matches!(other.commit(&ours), Err(CommitError::LeaseLost)));
+    assert_eq!(other.state, State::LeaseLost);
+    assert_eq!(root_in_zone(), Some(foreign));
+    other.close().unwrap();
+}
+
+#[test]
+#[ignore]
+fn gc_removes_unreachable_only() {
+    let c = client();
+    reset_zone(&c);
+    // Leftover from a crashed writer, and a record that is not a blob name.
+    let junk = chunk_data(b"leftover").remove(0);
+    c.update(&Update {
+        prereqs: vec![],
+        ops: vec![
+            Op::AddTxt { name: record_name(&junk.id), value: split_txt(&junk.bytes), ttl: 86400 },
+            Op::AddTxt { name: "readme".into(), value: vec![b"keep me".to_vec()], ttl: 300 },
+        ],
+    })
+    .unwrap();
+
+    let (mut b, root, _) = rw(false);
+    assert!(b.known.contains(&junk.id));
+    let empty_root = BlobId { kind: Kind::Node, hash: root };
+    // Mount-time GC: the empty root is reachable; the junk goes.
+    assert_eq!(b.gc(&HashSet::from([empty_root.clone()])).unwrap(), 1);
+    assert!(!b.known.contains(&junk.id));
+    assert_eq!(blob_ids_in_zone(), HashSet::from([empty_root.clone()]));
+
+    let s1 = snap(&T::Dir(vec![("a", T::File(b"first")), ("keep", T::File(b"kept"))]), &b.known);
+    b.commit(&s1).unwrap();
+    let s2 = snap(&T::Dir(vec![("b", T::File(b"second")), ("keep", T::File(b"kept"))]), &b.known);
+    b.commit(&s2).unwrap();
+    let gone: HashSet<BlobId> = b.known.difference(&s2.reachable).cloned().collect();
+    // Old root dir, file "a" node and chunk, the initial empty root.
+    assert_eq!(gone.len(), 4);
+    assert!(gone.contains(&empty_root));
+    assert_eq!(b.gc(&s2.reachable).unwrap(), 4);
+    assert_eq!(blob_ids_in_zone(), s2.reachable);
+    assert_eq!(b.known, s2.reachable);
+    assert_eq!(b.gc(&s2.reachable).unwrap(), 0);
+
+    let listing = c.axfr().unwrap();
+    assert!(listing.contains_key("readme"));
+    assert!(listing.contains_key("_root"));
+    assert!(listing.contains_key("_lock"));
+    b.close().unwrap();
+    // Still loads.
+    let (_, root, store) = ro();
+    assert_eq!(root, s2.root);
+    assert_eq!(store.blobs.len(), s2.reachable.len());
+}
+
+fn recovery_for(b: &Backend, tree: &T) -> (RecoveryFile, Snapshot) {
+    let s = snap(tree, &b.known);
+    let f = RecoveryFile::new(ZONE, b.committed.clone(), s.root.clone(), &s.new_blobs).unwrap();
+    (f, s)
+}
+
+#[test]
+#[ignore]
+fn recovery_applies_when_base_matches() {
+    reset_zone(&client());
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, _, _) = rw(false);
+    let (f, s) = recovery_for(&b, &T::Dir(vec![("saved", T::File(b"unsaved work"))]));
+    let path = recovery::write(dir.path(), &f).unwrap();
+    b.close().unwrap();
+
+    let (mut b, _, _) = rw(false);
+    assert_eq!(recovery::pending(dir.path(), ZONE), Some(path.clone()));
+    match recovery::apply(&mut b, &path).unwrap() {
+        Applied::Applied { root, blobs } => {
+            assert_eq!(root, RootValue { root: s.root.clone(), generation: 2 });
+            assert_eq!(blobs, s.new_blobs);
+        }
+        Applied::Conflict(p) => panic!("unexpected conflict {}", p.display()),
+    }
+    assert!(!path.exists());
+    assert_eq!(recovery::pending(dir.path(), ZONE), None);
+    assert_eq!(root_in_zone().unwrap().root, s.root);
+    b.close().unwrap();
+    let (_, root, store) = ro();
+    assert_eq!(root, s.root);
+    assert!(s.reachable.iter().all(|id| store.blobs.contains_key(id)));
+}
+
+#[test]
+#[ignore]
+fn recovery_conflict_renamed_when_root_moved() {
+    reset_zone(&client());
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, _, _) = rw(false);
+    let (f, _) = recovery_for(&b, &T::Dir(vec![("mine", T::File(b"mine"))]));
+    let path = recovery::write(dir.path(), &f).unwrap();
+    // Someone else commits meanwhile.
+    let other = snap(&T::Dir(vec![("theirs", T::File(b"theirs"))]), &b.known);
+    b.commit(&other).unwrap();
+    let before = root_in_zone();
+    let before_blobs = blob_ids_in_zone();
+
+    match recovery::apply(&mut b, &path).unwrap() {
+        Applied::Conflict(p) => {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("fs.test.recovery.conflict-"), "{name}");
+            assert_eq!(recovery::read(&p).unwrap(), f);
+            assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777 == 0o600);
+        }
+        Applied::Applied { .. } => panic!("applied over a moved root"),
+    }
+    assert!(!path.exists());
+    assert_eq!(recovery::pending(dir.path(), ZONE), None);
+    assert_eq!(root_in_zone(), before);
+    assert_eq!(blob_ids_in_zone(), before_blobs);
+    b.close().unwrap();
+}
+
+#[test]
+#[ignore]
+fn extract_writes_files() {
+    reset_zone(&client());
+    let (mut b, _, _) = rw(false);
+    // Part of the tree is already in the zone (committed), the rest only in the file.
+    let base = snap(&T::Dir(vec![("old", T::File(b"already in the zone"))]), &b.known);
+    b.commit(&base).unwrap();
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let (f, _) = recovery_for(
+        &b,
+        &T::Dir(vec![
+            ("old", T::File(b"already in the zone")),
+            ("big", T::File(&big)),
+            ("d", T::Dir(vec![("inner", T::File(b"inside")), ("empty", T::Dir(vec![]))])),
+            ("ln", T::Link("../nowhere")),
+        ]),
+    );
+    assert!(f.blobs.iter().all(|(id, _)| !base.reachable.contains(id)));
+    b.close().unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    recovery::extract(&f, &client(), &out).unwrap();
+    assert_eq!(std::fs::read(out.join("old")).unwrap(), b"already in the zone");
+    assert_eq!(std::fs::read(out.join("big")).unwrap(), big);
+    assert_eq!(std::fs::read(out.join("d/inner")).unwrap(), b"inside");
+    assert!(out.join("d/empty").is_dir());
+    assert_eq!(std::fs::read_link(out.join("ln")).unwrap(), std::path::PathBuf::from("../nowhere"));
+    assert_eq!(std::fs::metadata(out.join("big")).unwrap().permissions().mode() & 0o777, 0o640);
+    // Non-empty output dir is refused.
+    assert!(matches!(recovery::extract(&f, &client(), &out), Err(MountError::Io(_))));
+}
