@@ -114,8 +114,13 @@ files, so you can merge by hand. It writes nothing to DNS.
 
 ## Limits
 
-- About 15 MB per file and about 1000 entries per directory (each inode object
-  must fit one 64 KB record set). Larger fails with `EFBIG` / `ENOSPC`.
+- About 14.8 MB per file and about 1000 entries per directory, fewer with
+  long names (each inode object must fit one record of at most 64000 bytes).
+  A write or truncate that would make a file larger fails with `EFBIG`; a
+  create, mkdir, symlink or rename that would overflow a directory fails with
+  `ENOSPC`. The mount keeps working and other changes are still committed.
+- Names and symlink targets must be valid UTF-8 (`EINVAL` otherwise);
+  symlink targets are at most 4096 bytes (`ENAMETOOLONG`).
 - Zones of tens of MB: the whole zone is transferred at mount and the tree is
   held in memory.
 - One writer at a time; readers see the tree as of their mount.
@@ -126,8 +131,13 @@ files, so you can merge by hand. It writes nothing to DNS.
 
 ## Known limitations
 
-- While the DNS server is unreachable, unmounting can fail with `EBUSY` (a
-  request is waiting on a DNS timeout). Retry the unmount.
+- While the DNS server is unreachable, filesystem operations can stall for
+  tens of seconds at a time: the tree is locked while a flush or lease renewal
+  waits on DNS timeouts. Unmounting can fail with `EBUSY` meanwhile; retry the
+  unmount.
+- A signal (Ctrl-C) during startup, before the mount is up, leaves the lease
+  held until it expires; the next writable mount is refused until then (or use
+  `--force`).
 - If the lease cannot be released at unmount (server unreachable), the next
   writable mount is refused until the lease expires (up to the lease length);
   use `--force` to take it over sooner.
