@@ -1,5 +1,7 @@
 mod inode;
 mod fs;
+#[allow(dead_code)]
+mod store;
 use log::info;
 use std::env;
 use std::collections::BTreeMap;
