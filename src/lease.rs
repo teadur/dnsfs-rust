@@ -121,7 +121,7 @@ fn replace(c: &DnsClient, prereq: Prereq, new: &LockValue) -> Result<(), DnsErro
     })
 }
 
-/// Take the lease. `current` is the `_lock` value the caller read (from AXFR);
+/// Take the lease. `current` is the `_lock` value the caller read;
 /// it is not re-read here, the prerequisite guards against it having changed.
 pub fn acquire(c: &DnsClient, current: Option<&Txt>, ttl: Duration, force: bool) -> Result<LockValue, LeaseError> {
     let now = unix_now();

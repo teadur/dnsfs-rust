@@ -131,8 +131,12 @@ entries depending on name length. Exceeding these returns `EFBIG`/`ENOSPC`.
 
 ### Mount
 
-1. AXFR the zone (TCP, TSIG-signed). Index every `.d`/`.n` record by hash.
-2. Acquire the lease (unless `--read-only`).
+1. Acquire the lease (unless `--read-only`): read `_lock`, then take it over
+   with the prerequisite "`_lock` equals the value read".
+2. AXFR the zone (TCP, TSIG-signed). Index every `.d`/`.n` record by hash. This
+   comes after the lease: a previous writer still running can commit until we
+   hold the lease, and a listing taken before that could be stale (GC would
+   then delete the objects of its last commit).
 3. If `_root` is absent: create an empty root directory object and commit it with the
    prerequisite "`_root` does not exist" (this is "mkfs"). Read-only mount of an
    empty zone → refuse with a clear error.

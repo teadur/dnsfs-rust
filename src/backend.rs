@@ -272,42 +272,66 @@ fn abort_before_commit() -> bool {
 }
 
 impl Backend {
-    /// AXFR the zone, take the lease (read-write), create an empty root if
-    /// `_root` is absent (read-write only), and return the committed root
-    /// hash plus every `.d`/`.n` blob in the zone.
+    /// Open the zone. Read-write: read `_lock`, take the lease, then AXFR;
+    /// create an empty root if `_root` is absent. Read-only: just AXFR.
+    /// Returns the committed root hash plus every `.d`/`.n` blob in the zone.
+    ///
+    /// The lease comes before the listing: once we hold it, no other writer
+    /// can commit (its writes carry "`_lock` equals its lease"), so the
+    /// `_root` and blobs we list are current and mount-time GC cannot delete
+    /// the objects of a commit that landed while we were opening.
     pub fn open(client: DnsClient, zone: &str, access: Access, lease_ttl: Duration) -> Result<(Backend, Hash, BlobStore), MountError> {
-        let listing = client.axfr()?;
-        let mut store = BlobStore::default();
-        let mut committed = None;
-        let mut lock_raw = None;
-        for (name, txt) in listing {
-            match name.as_str() {
-                ROOT => {
-                    committed = Some(
-                        RootValue::parse(&txt)
-                            .ok_or_else(|| StoreError::Decode(format!("unparseable _root value {txt:?}")))?,
-                    )
-                }
-                LOCK => lock_raw = Some(txt),
-                _ => match parse_record_name(&name) {
-                    Some(id) => {
-                        store.blobs.insert(id, join_txt(&txt));
-                    }
-                    None => warn!("ignoring unexpected record {name:?} in the zone"),
-                },
+        Self::open_with_hook(client, zone, access, lease_ttl, || {})
+    }
+
+    /// `open`, calling `hook` right after the first read of the zone (`_lock`
+    /// for read-write, the listing for read-only). Test hook: lets a test run
+    /// another writer's commit at that point.
+    #[doc(hidden)]
+    pub fn open_with_hook(
+        client: DnsClient,
+        zone: &str,
+        access: Access,
+        lease_ttl: Duration,
+        hook: impl FnOnce(),
+    ) -> Result<(Backend, Hash, BlobStore), MountError> {
+        let mut hook = Some(hook);
+        let mut run_hook = || {
+            if let Some(h) = hook.take() {
+                h();
             }
-        }
-        let known: HashSet<BlobId> = store.blobs.keys().cloned().collect();
+        };
+        let lease = match access {
+            Access::ReadOnly => None,
+            Access::ReadWrite { force } => {
+                let lock_raw = client.get_txt(LOCK)?;
+                run_hook();
+                let held = lease::acquire(&client, lock_raw.as_ref(), lease_ttl, force)?;
+                info!("took the write lease as {}", held.holder);
+                Some(held)
+            }
+        };
         let mut b = Backend {
             client,
-            known,
-            committed,
-            lease: None,
-            state: State::ReadOnly,
+            known: HashSet::new(),
+            committed: None,
+            lease,
+            state: if matches!(access, Access::ReadOnly) { State::ReadOnly } else { State::Writable },
             zone: zone.to_string(),
             uncommitted: HashMap::new(),
             uncertain: None,
             ttl: lease_ttl,
+        };
+        let listed = b.list();
+        run_hook(); // no-op for read-write: it already ran
+        let store = match listed {
+            Ok(s) => s,
+            Err(e) => {
+                if let Err(re) = b.close() {
+                    warn!("releasing the lease after a failed zone listing: {re}");
+                }
+                return Err(e);
+            }
         };
 
         match access {
@@ -316,11 +340,8 @@ impl Backend {
                 let root = c.root.clone();
                 Ok((b, root, store))
             }
-            Access::ReadWrite { force } => {
-                let held = lease::acquire(&b.client, lock_raw.as_ref(), lease_ttl, force)?;
-                info!("took the write lease as {}", held.holder);
-                b.lease = Some(held);
-                b.state = State::Writable;
+            Access::ReadWrite { .. } => {
+                let mut store = store;
                 if b.committed.is_none() {
                     if let Err(e) = b.mkfs(&mut store) {
                         if let Err(re) = b.close() {
@@ -333,6 +354,31 @@ impl Backend {
                 Ok((b, root, store))
             }
         }
+    }
+
+    /// AXFR the zone: set `committed` and `known`, return the blobs.
+    fn list(&mut self) -> Result<BlobStore, MountError> {
+        let listing = self.client.axfr()?;
+        let mut store = BlobStore::default();
+        for (name, txt) in listing {
+            match name.as_str() {
+                ROOT => {
+                    self.committed = Some(
+                        RootValue::parse(&txt)
+                            .ok_or_else(|| StoreError::Decode(format!("unparseable _root value {txt:?}")))?,
+                    )
+                }
+                LOCK => {}
+                _ => match parse_record_name(&name) {
+                    Some(id) => {
+                        store.blobs.insert(id, join_txt(&txt));
+                    }
+                    None => warn!("ignoring unexpected record {name:?} in the zone"),
+                },
+            }
+        }
+        self.known = store.blobs.keys().cloned().collect();
+        Ok(store)
     }
 
     fn mkfs(&mut self, store: &mut BlobStore) -> Result<(), MountError> {

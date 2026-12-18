@@ -461,3 +461,74 @@ fn uncertain_commit_with_foreign_root_is_lease_lost() {
     assert_eq!(root_in_zone(), Some(foreign));
     a.close().unwrap();
 }
+
+/// Every blob reachable from `root`, looked up in `store` (panics if one is missing).
+fn reachable_from(root: &Hash, store: &BlobStore) -> HashSet<BlobId> {
+    let mut out = HashSet::new();
+    let mut todo = vec![BlobId { kind: Kind::Node, hash: root.clone() }];
+    while let Some(id) = todo.pop() {
+        if !out.insert(id.clone()) {
+            continue;
+        }
+        if id.kind == Kind::Data {
+            store.get(&id).unwrap_or_else(|e| panic!("{e}"));
+            continue;
+        }
+        match decode_object(&store.get(&id).unwrap_or_else(|e| panic!("{e}"))).unwrap() {
+            Object::Dir { entries, .. } => {
+                todo.extend(entries.into_values().map(|hash| BlobId { kind: Kind::Node, hash }))
+            }
+            Object::File { chunks, .. } => todo.extend(chunks.into_iter().map(|hash| BlobId { kind: Kind::Data, hash })),
+            Object::Symlink { .. } => {}
+        }
+    }
+    out
+}
+
+/// The zone as a blob store (AXFR).
+fn zone_store() -> BlobStore {
+    BlobStore {
+        blobs: client()
+            .axfr()
+            .unwrap()
+            .into_iter()
+            .filter_map(|(n, txt)| parse_record_name(&n).map(|id| (id, dnsfs_rs::store::join_txt(&txt))))
+            .collect(),
+    }
+}
+
+/// A previous writer A that is still running commits while B is opening
+/// (after B first looked at the zone, before B took the lease). B must not
+/// work from a stale `_root`: its mount-time GC would delete the objects of
+/// A's last commit and leave `_root` pointing at missing records.
+#[test]
+#[ignore]
+fn open_racing_a_live_writer_does_not_gc_its_commit() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let t1 = T::Dir(vec![("one", T::File(b"first commit"))]);
+    a.commit(&snap(&t1, &a.known)).unwrap();
+    // A uploads the objects of its next tree; they are in the zone (and in
+    // any listing B makes) but not committed yet.
+    let t2 = T::Dir(vec![("one", T::File(b"first commit")), ("two", T::File(b"second commit, racing B"))]);
+    let s2 = snap(&t2, &a.known);
+    upload_raw(&s2.new_blobs);
+
+    // B takes over by force (same as after A's lease expired by the clock).
+    let (mut b, broot, bstore) = Backend::open_with_hook(client(), ZONE, Access::ReadWrite { force: true }, TTL, || {
+        // A's commit of t2 lands while B is opening: `_lock` is still A's.
+        a.commit(&s2).unwrap();
+    })
+    .expect("open read-write");
+    assert_eq!(b.committed, root_in_zone(), "B sees the newest commit");
+    assert_eq!(broot, s2.root);
+    // B's mount-time GC.
+    b.gc(&reachable_from(&broot, &bstore)).unwrap();
+    // The committed tree is still complete.
+    let committed = root_in_zone().unwrap();
+    assert_eq!(committed.root, s2.root);
+    reachable_from(&committed.root, &zone_store());
+    // A can no longer write.
+    assert!(matches!(a.commit(&snap(&t1, &a.known)), Err(CommitError::LeaseLost)));
+    b.close().unwrap();
+}
