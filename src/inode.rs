@@ -46,28 +46,26 @@ pub enum Inode {
 }
 
 pub trait InodeTrait {
+    #[cfg(test)]
     fn inode_num(&self) -> u64;
     fn attrs(&self) -> &FileAttr;
+    #[cfg(test)]
     fn path(&self) -> &String;
     fn data(&self) -> &Vec<u8>;
-    #[allow(dead_code)]
     fn parent(&self) -> u64;
     fn name(&self) -> &String;
     fn contents(&self) -> &Vec<u64>;
     fn set_attrs(&mut self, _: FileAttr);
-    #[allow(dead_code)]
     fn set_path(&mut self, _: String);
-    #[allow(dead_code)]
-    fn set_inode_num(&mut self, _: u64);
     fn set_parent(&mut self, _:u64);
-    fn set_data(&mut self, _: Vec<u8>);
+    /// Replace a regular file's data; EISDIR/EINVAL for other kinds.
+    #[cfg(test)]
+    fn set_data(&mut self, _: Vec<u8>) -> Result<(), i32>;
     fn set_name(&mut self, _: String);
-    fn set_contents(&mut self, _: Vec<u64>);
-    fn set_symlink_data(&mut self, _: String);
-    fn write_data(&mut self, _: &[u8], _: usize);
 }
 
 impl InodeTrait for Inode {
+    #[cfg(test)]
     fn inode_num(&self) -> u64 {
         match self {
             Inode::FileInode(ref a) => return a.inode_num.clone(),
@@ -84,6 +82,7 @@ impl InodeTrait for Inode {
         };
     }
 
+    #[cfg(test)]
     fn path(&self) -> &String {
         match self {
             Inode::FileInode(ref a) => return &a.path,
@@ -138,23 +137,6 @@ impl InodeTrait for Inode {
         };
     }
 
-    fn set_inode_num(&mut self, ino: u64) {
-        match self {
-            Inode::FileInode(ref mut a) =>  {
-                a.inode_num = ino.clone();
-                a.attrs.ino = ino.clone();
-            },
-            Inode::DirectoryInode(ref mut b) =>  {
-                b.inode_num = ino.clone();
-                b.attrs.ino = ino.clone();
-            },
-            Inode::LinkInode(ref mut c) => {
-                c.inode_num = ino.clone();
-                c.attrs.ino = ino.clone();
-            },
-        };
-    }
-
     fn set_parent(&mut self, parent: u64) {
         match self {
             Inode::FileInode(ref mut a) =>  a.parent = parent,
@@ -171,36 +153,16 @@ impl InodeTrait for Inode {
         };
     }
 
-    fn set_data(&mut self, data: Vec<u8>) {
+    #[cfg(test)]
+    fn set_data(&mut self, data: Vec<u8>) -> Result<(), i32> {
         match self {
-            Inode::FileInode(ref mut a) =>  a.data = data.clone(),
-            Inode::DirectoryInode(_) => todo!(),
-            Inode::LinkInode(_) => todo!(),
-        };
-    }
-
-    fn write_data(&mut self, data: &[u8], offset: usize) {
-        match self {
-            Inode::FileInode(ref mut a) =>  a.data.splice(offset.., data.iter().copied()),
-            Inode::DirectoryInode(_) => todo!(),
-            Inode::LinkInode(_) => todo!(),
-        };
-    }
-
-    fn set_contents(&mut self, data: Vec<u64>) {
-        match self {
-            Inode::FileInode(_) =>  todo!(),
-            Inode::DirectoryInode(ref mut a) => a.contents = data.clone(),
-            Inode::LinkInode(_) => todo!(),
-        };
-    }
-
-    fn set_symlink_data(&mut self, path: String) {
-        match self {
-            Inode::FileInode(_) => todo!(),
-            Inode::DirectoryInode(_) => todo!(),
-            Inode::LinkInode(ref mut c) => c.target_path = path.to_string(),
-        };
+            Inode::FileInode(ref mut a) => {
+                a.data = data;
+                Ok(())
+            }
+            Inode::DirectoryInode(_) => Err(libc::EISDIR),
+            Inode::LinkInode(_) => Err(libc::EINVAL),
+        }
     }
 }
 

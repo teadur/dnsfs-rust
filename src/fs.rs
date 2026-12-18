@@ -1,26 +1,31 @@
-use log::{info,debug,error,warn};
+//! The in-memory filesystem tree: the authoritative state while mounted.
+//! FUSE requests reach it through `mount::DnsFs`, which handles locking,
+//! read-only checks and flushing; the `op_*` methods here hold the logic and
+//! return errno values so they can be tested without a kernel.
+
+use log::debug;
 use crate::inode::{Inode, DirectoryInode, FileInode, LinkInode, InodeTrait};
-use std::env;
 use std::path::Path;
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use libc::c_int;
-use libc::{EBADF, EPERM, EACCES, S_ISGID, ENOENT, ENOSYS, EINVAL, EEXIST};
-use libc::{W_OK, R_OK, X_OK, O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE};
+use libc::{EACCES, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
+use libc::{O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE};
 use std::time::{SystemTime, Duration};
-use fuser::{TimeOrNow, FileAttr, FileType, Filesystem, Request, ReplyAttr, ReplyData, ReplyEntry, ReplyDirectory, ReplyEmpty, ReplyOpen, ReplyWrite, ReplyCreate, MountOption, ReplyStatfs};
+use fuser::{TimeOrNow, FileAttr, FileType};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::UNIX_EPOCH;
-use crate::store::{
+use dnsfs_rs::store::{
     chunk_data, decode_chunk, decode_object, encode_object, Blob, BlobId, BlobStore, Hash, Kind,
     Meta, Object, Snapshot, StoreError, CHUNK_SIZE,
 };
 
 const FILE_HANDLE_READ_BIT: u64 = 1 << 63;
-const FILE_HANDLE_WRITE_BIT: u64 = 1 << 62;
+pub const FILE_HANDLE_WRITE_BIT: u64 = 1 << 62;
 
 const FMODE_EXEC: i32 = 0x20;
 
-const ROOT_INO: u64 = 1;
+pub const ROOT_INO: u64 = 1;
 /// Preferred I/O size reported in `st_blksize` (one data chunk).
 const BLKSIZE: u32 = CHUNK_SIZE as u32;
 const OBJECT_VERSION: u8 = 1;
@@ -30,7 +35,10 @@ pub struct TreeFilesystem {
     tree: BTreeMap<u64, Inode>, 
     cur_inode: u64,
     block_size: u32,
-    file_handles: BTreeMap<u64, u64>,
+    /// Last file handle number handed out.
+    next_fh: u64,
+    /// Set by `snapshot` when an object is too large: true for a directory.
+    too_large_dir: Option<bool>,
     /// Node-object hash per inode; valid only while the inode and its subtree are unchanged.
     hash_cache: HashMap<u64, Hash>,
     /// Data-chunk hashes per file inode.
@@ -43,23 +51,15 @@ impl TreeFilesystem {
             tree: BTreeMap::new(),
             cur_inode: 0,
             block_size: 512,
-            file_handles: BTreeMap::new(),
+            next_fh: 0,
+            too_large_dir: None,
             hash_cache: HashMap::new(),
             chunk_cache: HashMap::new(),
         }
     }
 
-    pub fn new(contents: &BTreeMap<String, String>) -> TreeFilesystem {
-        let mut fs = TreeFilesystem::empty(1000, 1000);
-
-        for (name, data) in contents {
-            let _ = fs.create_inode(name.clone(), FileType::RegularFile, 0o644, data.to_string().len() as u64, 1000, 1000, 1, data.to_string());
-        }
-        dbg!(fs.tree.clone());
-        fs
-    }
-
     /// A filesystem holding only the root directory (ino 1, mode 0o755).
+    #[cfg(test)]
     pub fn empty(uid: u32, gid: u32) -> Self {
         let mut fs = TreeFilesystem::blank();
         let _ = fs.create_inode("/".to_string(), FileType::Directory, 0o755, 0, uid, gid, 0, "".to_string());
@@ -68,8 +68,7 @@ impl TreeFilesystem {
 
 }
 
-// Object (DNS backend) API; callers arrive with the backend/mount wiring.
-#[allow(dead_code)]
+// Object (DNS backend) API.
 impl TreeFilesystem {
     /// Build the tree rooted at dir object `root`. Inode numbers are assigned
     /// depth-first in sorted entry order, root = 1. Missing or invalid objects → Err.
@@ -140,7 +139,7 @@ impl TreeFilesystem {
         FileAttr {
             ino,
             size,
-            blocks: (size + self.block_size as u64 - 1) / self.block_size as u64,
+            blocks: blocks_for(size, self.block_size),
             atime: time_from_pair(meta.atime),
             mtime: time_from_pair(meta.mtime),
             ctime,
@@ -158,7 +157,10 @@ impl TreeFilesystem {
 
     /// Serialise the tree. Only inodes without a cached hash are re-encoded;
     /// blobs whose id is absent from `known` are (re)produced in `new_blobs`.
+    /// After `StoreError::TooLarge`, `too_large_dir()` says whether a directory
+    /// (else a file) was too large.
     pub fn snapshot(&mut self, known: &HashSet<BlobId>) -> Result<Snapshot, StoreError> {
+        self.too_large_dir = None;
         let mut acc = SnapAcc { known, reachable: HashSet::new(), new_blobs: Vec::new() };
         let root = self.snap_node(ROOT_INO, &mut acc)?;
         Ok(Snapshot { root, reachable: acc.reachable, new_blobs: acc.new_blobs })
@@ -215,7 +217,12 @@ impl TreeFilesystem {
                 return Ok(h.clone());
             }
         }
-        let blob = encode_object(&obj)?;
+        let is_dir = matches!(obj, Object::Dir { .. });
+        let blob = encode_object(&obj).inspect_err(|e| {
+            if matches!(e, StoreError::TooLarge(_)) {
+                self.too_large_dir = Some(is_dir);
+            }
+        })?;
         let h = blob.id.hash.clone();
         acc.add(blob);
         self.hash_cache.insert(ino, h.clone());
@@ -237,127 +244,124 @@ impl TreeFilesystem {
         // left to follow; the caller is expected to mark the parent too.
     }
 
+    /// Whether the object that made the last `snapshot` fail with `TooLarge`
+    /// was a directory (None: the last snapshot did not fail that way).
+    pub fn too_large_dir(&self) -> Option<bool> {
+        self.too_large_dir
+    }
+
     /// True iff some inode lacks a cached hash, i.e. the root's hash is not cached.
     pub fn is_dirty(&self) -> bool {
         !self.hash_cache.contains_key(&ROOT_INO)
     }
 }
 
-impl TreeFilesystem {    
-    fn create_inode(&mut self, path: String, ino_type: FileType, mode: u16, size: u64, uid: u32, gid: u32, parent: u64, data: String) -> &Inode {
-        let curtime = SystemTime::now();
+/// Values reported by `statfs`. The zone has no real capacity limit, so the
+/// totals are fixed and plausible; `bfree`/`ffree` shrink with what is stored.
+#[derive(Debug, Clone, Copy)]
+pub struct StatfsValues {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub bsize: u32,
+    pub namelen: u32,
+    pub frsize: u32,
+}
+
+const STATFS_BLOCKS: u64 = 1 << 20; // 8 GiB at 8 KiB blocks
+const STATFS_FILES: u64 = 1 << 20;
+const NAME_MAX: usize = 255;
+/// Refuse writes/truncates beyond this (keeps a stray huge offset from
+/// allocating memory; such a file could never be committed anyway).
+const MAX_FILE_BYTES: u64 = 1 << 30;
+
+/// One `readdir` entry: (ino, offset of the *next* entry, kind, name).
+pub type DirEntry = (u64, i64, FileType, String);
+
+impl TreeFilesystem {
+    fn new_attrs(&mut self, kind: FileType, perm: u16, size: u64, uid: u32, gid: u32, nlink: u32) -> FileAttr {
+        let now = SystemTime::now();
         self.cur_inode += 1;
-        let attr = FileAttr{
+        FileAttr {
             ino: self.cur_inode,
-            size: size,
-            blocks: (size + self.block_size as u64 - 1) / self.block_size as u64,
-            atime: curtime,
-            mtime: curtime,
-            ctime: curtime,
-            crtime: curtime,
-            kind: ino_type,
-            perm: mode,
-            nlink: 1,
-            uid: uid,
-            gid: gid,
+            size,
+            blocks: blocks_for(size, self.block_size),
+            atime: now,
+            mtime: now,
+            ctime: now,
+            crtime: now,
+            kind,
+            perm,
+            nlink,
+            uid,
+            gid,
             rdev: 0,
             flags: 0,
             blksize: BLKSIZE,
-        };
-
-        let mut name = path.clone();
-        if path != "/" {
-            name = Path::new(&path).file_name().unwrap().to_str().unwrap().to_string();
         }
-        let inode: Inode = match ino_type {
-            FileType::RegularFile => 
-                Inode::FileInode(FileInode{
-                    inode_num: self.cur_inode,
-                    attrs: attr,
-                    path: path.clone(),
-                    data: data.clone().into(),
-                    num_links: attr.nlink,
-                    parent: parent,
-                    name: name,
-                }),
-            FileType::Directory =>
-                Inode::DirectoryInode(DirectoryInode{
-                    inode_num: self.cur_inode,
-                    attrs: attr,
-                    path: path.clone(),
-                    contents: Vec::new(),
-                    num_links: attr.nlink,
-                    parent: parent,
-                    name: name,
-                }),
-            _ => todo!(),
-        };
-
-        // Update the contents of the parent here!
-        if self.cur_inode != 1 {
-            let mut parent_inode = self.get_inode(parent).unwrap().clone();
-            let mut pcontents = parent_inode.contents().clone();
-            pcontents.push(self.cur_inode);
-            parent_inode.set_contents(pcontents);
-            self.set_inode(parent_inode.inode_num(), parent_inode);
-        }
-
-        self.set_inode(self.cur_inode, inode);
-        self.get_inode(self.cur_inode).unwrap()
     }
 
-    fn create_symlink(&mut self, path: String, mode: u16, size: u64, uid: u32, gid: u32, parent: u64, target_path: String) -> &Inode {
-        let curtime = SystemTime::now();
-        self.cur_inode += 1;
-        let attr = FileAttr{
-            ino: self.cur_inode,
-            size: size,
-            blocks: (size + self.block_size as u64 - 1) / self.block_size as u64,
-            atime: curtime,
-            mtime: curtime,
-            ctime: curtime,
-            crtime: curtime,
-            kind: FileType::Symlink,
-            perm: mode,
-            nlink: 1,
-            uid: uid,
-            gid: gid,
-            rdev: 0,
-            flags: 0,
-            blksize: BLKSIZE,
+    /// Insert a new inode under `parent` (ino 1 for the root). Returns the new ino.
+    /// `data` is the file content or the symlink target; ignored for directories.
+    fn insert_new(&mut self, path: String, kind: FileType, perm: u16, uid: u32, gid: u32, parent: u64, data: &[u8]) -> u64 {
+        let size = if kind == FileType::Directory { 0 } else { data.len() as u64 };
+        let nlink = if kind == FileType::Directory { 2 } else { 1 };
+        let attrs = self.new_attrs(kind, perm, size, uid, gid, nlink);
+        let ino = attrs.ino;
+        let name = if path == "/" {
+            path.clone()
+        } else {
+            Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
         };
-
-        let mut name = path.clone();
-        if path != "/" {
-            name = Path::new(&path).file_name().unwrap().to_str().unwrap().to_string();
+        let inode = match kind {
+            FileType::Directory => Inode::DirectoryInode(DirectoryInode {
+                inode_num: ino, attrs, path, contents: Vec::new(), num_links: nlink, parent, name,
+            }),
+            FileType::Symlink => Inode::LinkInode(LinkInode {
+                inode_num: ino, attrs, path, name, parent, num_links: nlink,
+                target_path: String::from_utf8_lossy(data).to_string(),
+            }),
+            _ => Inode::FileInode(FileInode {
+                inode_num: ino, attrs, path, data: data.to_vec(), num_links: nlink, name, parent,
+            }),
+        };
+        if ino != ROOT_INO {
+            if let Some(Inode::DirectoryInode(p)) = self.tree.get_mut(&parent) {
+                p.contents.push(ino);
+                if kind == FileType::Directory {
+                    p.num_links += 1;
+                    p.attrs.nlink = p.num_links;
+                }
+            }
         }
-
-        let inode = Inode::LinkInode(LinkInode{
-            inode_num: self.cur_inode,
-            attrs: attr,
-            path: path.clone(),
-            num_links: attr.nlink,
-            parent: parent,
-            name: name,
-            target_path: target_path,
-        });
-
-        // Update the contents of the parent here!
-        if self.cur_inode != 1 {
-            let mut parent_inode = self.get_inode(parent).unwrap().clone();
-            let mut pcontents = parent_inode.contents().clone();
-            pcontents.push(self.cur_inode);
-            parent_inode.set_contents(pcontents);
-            self.set_inode(parent_inode.inode_num(), parent_inode);
-        }
-
-        self.set_inode(self.cur_inode, inode);
-        self.get_inode(self.cur_inode).unwrap()
+        self.set_inode(ino, inode);
+        ino
     }
 
-    fn remove_inode(&mut self, ino: u64) {
-        info!("remove_inode(ino={})",ino);
-        self.tree.remove(&ino);
+    #[cfg(test)]
+    fn create_inode(&mut self, path: String, ino_type: FileType, mode: u16, _size: u64, uid: u32, gid: u32, parent: u64, data: String) -> &Inode {
+        let ino = self.insert_new(path, ino_type, mode, uid, gid, parent, data.as_bytes());
+        self.get_inode(ino).expect("just inserted")
+    }
+
+    #[cfg(test)]
+    fn create_symlink(&mut self, path: String, mode: u16, _size: u64, uid: u32, gid: u32, parent: u64, target_path: String) -> &Inode {
+        let ino = self.insert_new(path, FileType::Symlink, mode, uid, gid, parent, target_path.as_bytes());
+        self.get_inode(ino).expect("just inserted")
+    }
+
+    /// Drop `ino` (and, for a directory, everything below it) from the tree and caches.
+    fn remove_subtree(&mut self, ino: u64) {
+        debug!("remove_subtree(ino={})", ino);
+        if let Some(node) = self.tree.remove(&ino) {
+            for c in node.contents().clone() {
+                self.remove_subtree(c);
+            }
+        }
+        self.hash_cache.remove(&ino);
+        self.chunk_cache.remove(&ino);
     }
 
     fn set_inode(&mut self, ino: u64, inode_data: Inode) {
@@ -368,31 +372,25 @@ impl TreeFilesystem {
         self.tree.get(&ino)
     }
 
-    fn get_inode_by_path(&self, path: String) -> Option<&Inode> {
-        for (_ino_num, ino_data) in &self.tree {
-            if path == *ino_data.path() {
-                return Some(ino_data);
-            }
-        }
-        return None;
+    fn get_inode_mut(&mut self, ino: u64) -> Option<&mut Inode> {
+        self.tree.get_mut(&ino)
     }
 
-    fn allocate_file_handle(&mut self, ino: u64, can_read: bool, can_write: bool) -> u64 {
-        let fh_num: u64;
-        if let Some(curfh) = self.file_handles.get(&ino) {
-            fh_num = curfh + 1;
-        } else {
-            fh_num = 1;
-        }
-        info!("allocate_file_handle: ino={}, fh_num={}", ino, fh_num);
+    /// Child of directory `parent` called `name`.
+    pub fn find_child(&self, parent: u64, name: &OsStr) -> Option<u64> {
+        let name = name.to_string_lossy();
+        self.get_inode(parent)?
+            .contents()
+            .iter()
+            .copied()
+            .find(|c| self.get_inode(*c).is_some_and(|n| *n.name() == name))
+    }
 
-
-        let mut fh = fh_num;
-        // panic if we have run out of file handles
-        assert!(fh < FILE_HANDLE_READ_BIT.min(FILE_HANDLE_WRITE_BIT));
-
-        self.file_handles.insert(ino, fh_num);
-
+    /// A new file handle; the top bits record the access mode it was opened with.
+    pub fn new_file_handle(&mut self, can_read: bool, can_write: bool) -> u64 {
+        self.next_fh += 1;
+        let mut fh = self.next_fh;
+        assert!(fh < FILE_HANDLE_READ_BIT.min(FILE_HANDLE_WRITE_BIT), "file handles exhausted");
         if can_read {
             fh |= FILE_HANDLE_READ_BIT;
         }
@@ -402,59 +400,456 @@ impl TreeFilesystem {
         fh
     }
 
-    fn release_file_handle(&mut self, ino: u64) {
-        let fh_num = self.file_handles.get(&ino).unwrap();
-        info!("release_file_handle: ino={}, fh_num={}", &ino, fh_num - 1);
-        if fh_num.clone() != 0 {
-            self.file_handles.insert(ino, fh_num - 1);
+    fn can_read(&self, a: &FileAttr, req_uid: u32, req_gid: u32) -> bool {
+        perm_allows(a, req_uid, req_gid, 0o4)
+    }
+
+    fn can_write(&self, a: &FileAttr, req_uid: u32, req_gid: u32) -> bool {
+        perm_allows(a, req_uid, req_gid, 0o2)
+    }
+
+    fn can_execute(&self, a: &FileAttr, req_uid: u32, req_gid: u32) -> bool {
+        perm_allows(a, req_uid, req_gid, 0o1)
+    }
+
+    /// The directory `parent`, checked for being a directory that the caller may
+    /// modify (write + search). Returns its path.
+    fn writable_dir(&self, parent: u64, uid: u32, gid: u32) -> Result<String, c_int> {
+        match self.get_inode(parent) {
+            None => Err(ENOENT),
+            Some(Inode::DirectoryInode(d)) => {
+                if self.can_write(&d.attrs, uid, gid) && self.can_execute(&d.attrs, uid, gid) {
+                    Ok(d.path.clone())
+                } else {
+                    Err(EACCES)
+                }
+            }
+            Some(_) => Err(ENOTDIR),
         }
     }
 
-    fn can_read(&self, mode: u16, uid: u32, gid: u32, req_uid: u32, req_gid: u32) -> bool {
-        let is_owner = req_uid == uid;
-        let is_in_grp = req_gid == gid;
-
-        // Check octal permissions
-        let can_owner_read = mode & 0o400 != 0;
-        let can_grp_read = mode & 0o040 != 0;
-        let can_other_read = mode & 0o004 != 0;
-
-        if (can_owner_read && is_owner) || (can_grp_read && is_in_grp) || can_other_read || (req_uid == 0 && req_gid == 0) {
-            return true;
+    /// Set mtime and ctime of `ino` to now.
+    fn touch(&mut self, ino: u64) {
+        let now = SystemTime::now();
+        if let Some(n) = self.get_inode_mut(ino) {
+            let mut a = *n.attrs();
+            a.mtime = now;
+            a.ctime = now;
+            n.set_attrs(a);
         }
-        false
     }
 
-    fn can_write(&self, mode: u16, uid: u32, gid: u32, req_uid: u32, req_gid: u32) -> bool {
-        let is_owner = req_uid == uid;
-        let is_in_grp = req_gid == gid;
-
-        // Check octal permissions
-        let can_owner_write = mode & 0o200 != 0;
-        let can_grp_write = mode & 0o020 != 0;
-        let can_other_write = mode & 0o002 != 0;
-
-        if (can_owner_write && is_owner) || (can_grp_write && is_in_grp) || can_other_write || (req_uid == 0 && req_gid == 0) {
-            return true;
+    fn check_new_name(&self, parent: u64, name: &OsStr) -> Result<(), c_int> {
+        let s = name.to_string_lossy();
+        if s.is_empty() || s == "." || s == ".." || s.contains('/') {
+            return Err(EINVAL);
         }
-        false
+        if name.len() > NAME_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        if self.find_child(parent, name).is_some() {
+            return Err(EEXIST);
+        }
+        Ok(())
     }
 
-    fn can_execute(&self, mode: u16, uid: u32, gid: u32, req_uid: u32, req_gid: u32) -> bool {
-        let is_owner = req_uid == uid;
-        let is_in_grp = req_gid == gid;
-
-        // Check octal permissions
-        let can_owner_exec = mode & 0o100 != 0;
-        let can_grp_exec = mode & 0o010 != 0;
-        let can_other_exec = mode & 0o001 != 0;
-
-        if (can_owner_exec && is_owner) || (can_grp_exec && is_in_grp) || can_other_exec || (req_uid == 0 && req_gid == 0) {
-            return true;
-        }
-        false
+    /// Create a node of `kind` under `parent`: all checks, insert, parent
+    /// mtime/ctime, dirty marking. Returns the new attributes.
+    fn make_node(&mut self, parent: u64, name: &OsStr, kind: FileType, perm: u16, uid: u32, gid: u32, data: &[u8]) -> Result<FileAttr, c_int> {
+        let parent_path = self.writable_dir(parent, uid, gid)?;
+        self.check_new_name(parent, name)?;
+        let path = Path::new(&parent_path).join(name).to_string_lossy().to_string();
+        let ino = self.insert_new(path, kind, perm, uid, gid, parent, data);
+        self.touch(parent);
+        self.mark_dirty(ino);
+        Ok(*self.get_inode(ino).expect("just inserted").attrs())
     }
 
+    pub fn op_getattr(&self, ino: u64) -> Result<FileAttr, c_int> {
+        self.get_inode(ino).map(|n| *n.attrs()).ok_or(ENOENT)
+    }
+
+    pub fn op_lookup(&self, parent: u64, name: &OsStr) -> Result<FileAttr, c_int> {
+        match self.get_inode(parent) {
+            None => Err(ENOENT),
+            Some(Inode::DirectoryInode(_)) => {
+                let c = self.find_child(parent, name).ok_or(ENOENT)?;
+                self.op_getattr(c)
+            }
+            Some(_) => Err(ENOTDIR),
+        }
+    }
+
+    /// Directory entries from `offset` on ("." and ".." first).
+    pub fn op_readdir(&self, ino: u64, offset: i64) -> Result<Vec<DirEntry>, c_int> {
+        let d = match self.get_inode(ino) {
+            None => return Err(ENOENT),
+            Some(Inode::DirectoryInode(d)) => d,
+            Some(_) => return Err(ENOTDIR),
+        };
+        let parent = if ino == ROOT_INO || d.parent == 0 { ino } else { d.parent };
+        let mut all: Vec<(u64, FileType, String)> =
+            vec![(ino, FileType::Directory, ".".into()), (parent, FileType::Directory, "..".into())];
+        for c in &d.contents {
+            if let Some(n) = self.get_inode(*c) {
+                all.push((*c, n.attrs().kind, n.name().clone()));
+            }
+        }
+        Ok(all
+            .into_iter()
+            .enumerate()
+            .skip(offset.max(0) as usize)
+            .map(|(i, (ino, kind, name))| (ino, i as i64 + 1, kind, name))
+            .collect())
+    }
+
+    /// Check access for `open` with `flags`; returns a new file handle.
+    pub fn op_open(&mut self, ino: u64, flags: i32, uid: u32, gid: u32) -> Result<u64, c_int> {
+        let (read, write) = match flags & O_ACCMODE {
+            O_RDONLY => (true, false),
+            O_WRONLY => (false, true),
+            O_RDWR => (true, true),
+            _ => return Err(EINVAL),
+        };
+        let a = match self.get_inode(ino) {
+            None => return Err(ENOENT),
+            // The kernel follows symlinks itself.
+            Some(Inode::LinkInode(_)) => return Err(ELOOP),
+            Some(Inode::DirectoryInode(_)) if write => return Err(EISDIR),
+            Some(n) => *n.attrs(),
+        };
+        let exec = flags & FMODE_EXEC != 0;
+        if (read && !exec && !self.can_read(&a, uid, gid))
+            || (write && !self.can_write(&a, uid, gid))
+            || (exec && !self.can_execute(&a, uid, gid))
+        {
+            return Err(EACCES);
+        }
+        Ok(self.new_file_handle(read, write))
+    }
+
+    /// access(2): F_OK, or the R/W/X bits in `mask` (root passes R/W always).
+    pub fn op_access(&self, ino: u64, mask: i32, uid: u32, gid: u32) -> Result<(), c_int> {
+        let a = self.op_getattr(ino)?;
+        let ok = (mask & libc::R_OK == 0 || self.can_read(&a, uid, gid))
+            && (mask & libc::W_OK == 0 || self.can_write(&a, uid, gid))
+            && (mask & libc::X_OK == 0 || self.can_execute(&a, uid, gid));
+        if ok { Ok(()) } else { Err(EACCES) }
+    }
+
+    pub fn op_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, c_int> {
+        match self.get_inode(ino) {
+            None => Err(ENOENT),
+            Some(Inode::FileInode(f)) => {
+                let len = f.data.len() as u64;
+                let start = offset.min(len) as usize;
+                let end = offset.saturating_add(size as u64).min(len) as usize;
+                Ok(f.data[start..end].to_vec())
+            }
+            Some(Inode::DirectoryInode(_)) => Err(EISDIR),
+            Some(Inode::LinkInode(_)) => Err(EINVAL),
+        }
+    }
+
+    pub fn op_readlink(&self, ino: u64) -> Result<Vec<u8>, c_int> {
+        match self.get_inode(ino) {
+            Some(Inode::LinkInode(l)) => Ok(l.target_path.as_bytes().to_vec()),
+            Some(_) => Err(EINVAL),
+            None => Err(ENOENT),
+        }
+    }
+
+    fn file_mut(&mut self, ino: u64) -> Result<&mut FileInode, c_int> {
+        match self.get_inode_mut(ino) {
+            None => Err(ENOENT),
+            Some(Inode::FileInode(f)) => Ok(f),
+            Some(Inode::DirectoryInode(_)) => Err(EISDIR),
+            Some(Inode::LinkInode(_)) => Err(EINVAL),
+        }
+    }
+
+    /// Write `data` at `offset`; a gap past EOF is zero-filled.
+    pub fn op_write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, c_int> {
+        let end = offset.checked_add(data.len() as u64).ok_or(EFBIG)?;
+        if end > MAX_FILE_BYTES {
+            return Err(EFBIG);
+        }
+        let block_size = self.block_size;
+        let f = self.file_mut(ino)?;
+        let (offset, end) = (offset as usize, end as usize);
+        if f.data.len() < end {
+            f.data.resize(end, 0);
+        }
+        f.data[offset..end].copy_from_slice(data);
+        let now = SystemTime::now();
+        f.attrs.size = f.data.len() as u64;
+        f.attrs.blocks = blocks_for(f.attrs.size, block_size);
+        f.attrs.mtime = now;
+        f.attrs.ctime = now;
+        self.mark_dirty(ino);
+        Ok(data.len() as u32)
+    }
+
+    /// Truncate or zero-extend the file to `size` bytes.
+    pub fn op_truncate(&mut self, ino: u64, size: u64) -> Result<(), c_int> {
+        if size > MAX_FILE_BYTES {
+            return Err(EFBIG);
+        }
+        let block_size = self.block_size;
+        let f = self.file_mut(ino)?;
+        f.data.resize(size as usize, 0);
+        let now = SystemTime::now();
+        f.attrs.size = size;
+        f.attrs.blocks = blocks_for(size, block_size);
+        f.attrs.mtime = now;
+        f.attrs.ctime = now;
+        self.mark_dirty(ino);
+        Ok(())
+    }
+
+    /// chmod/chown/truncate/utimes. Only the owner (or root) may change mode,
+    /// group or set explicit times; only root may change the owner; size and
+    /// "now" times need write permission (or ownership, for times).
+    pub fn op_setattr(&mut self, ino: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>,
+                      atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, req_uid: u32, req_gid: u32) -> Result<FileAttr, c_int> {
+        let a = self.op_getattr(ino)?;
+        let owner = req_uid == 0 || req_uid == a.uid;
+        let writer = self.can_write(&a, req_uid, req_gid);
+        if (mode.is_some() || gid.is_some_and(|g| g != a.gid)) && !owner {
+            return Err(EPERM);
+        }
+        if uid.is_some_and(|u| u != a.uid) && req_uid != 0 {
+            return Err(EPERM);
+        }
+        for t in [atime, mtime].iter().flatten() {
+            match t {
+                TimeOrNow::SpecificTime(_) if !owner => return Err(EPERM),
+                TimeOrNow::Now if !owner && !writer => return Err(EACCES),
+                _ => {}
+            }
+        }
+        if let Some(s) = size {
+            if !writer {
+                return Err(EACCES);
+            }
+            self.op_truncate(ino, s)?;
+        }
+        let node = self.get_inode_mut(ino).ok_or(ENOENT)?;
+        let mut attrs = *node.attrs();
+        let now = SystemTime::now();
+        if let Some(m) = mode {
+            attrs.perm = (m & 0o7777) as u16;
+        }
+        if let Some(u) = uid {
+            attrs.uid = u;
+        }
+        if let Some(g) = gid {
+            attrs.gid = g;
+        }
+        let resolve = |t: TimeOrNow| match t {
+            TimeOrNow::Now => now,
+            TimeOrNow::SpecificTime(t) => t,
+        };
+        if let Some(t) = atime {
+            attrs.atime = resolve(t);
+        }
+        if let Some(t) = mtime {
+            attrs.mtime = resolve(t);
+        }
+        attrs.ctime = now;
+        node.set_attrs(attrs);
+        self.mark_dirty(ino);
+        Ok(attrs)
+    }
+
+    pub fn op_create(&mut self, parent: u64, name: &OsStr, mode: u32, umask: u32, uid: u32, gid: u32) -> Result<FileAttr, c_int> {
+        let perm = (mode & !umask & 0o7777) as u16;
+        self.make_node(parent, name, FileType::RegularFile, perm, uid, gid, b"")
+    }
+
+    pub fn op_mkdir(&mut self, parent: u64, name: &OsStr, mode: u32, umask: u32, uid: u32, gid: u32) -> Result<FileAttr, c_int> {
+        let perm = (mode & !umask & 0o7777) as u16;
+        self.make_node(parent, name, FileType::Directory, perm, uid, gid, b"")
+    }
+
+    pub fn op_symlink(&mut self, parent: u64, name: &OsStr, target: &Path, uid: u32, gid: u32) -> Result<FileAttr, c_int> {
+        // POSIX: the target is stored verbatim and never resolved here.
+        let target = target.as_os_str().as_bytes();
+        if target.is_empty() {
+            return Err(ENOENT);
+        }
+        self.make_node(parent, name, FileType::Symlink, 0o777, uid, gid, target)
+    }
+
+    /// Detach `child` from directory `parent` and drop it (with its subtree).
+    fn remove_entry(&mut self, parent: u64, child: u64) {
+        let is_dir = matches!(self.get_inode(child), Some(Inode::DirectoryInode(_)));
+        if let Some(Inode::DirectoryInode(p)) = self.get_inode_mut(parent) {
+            p.contents.retain(|c| *c != child);
+            if is_dir {
+                p.num_links = p.num_links.saturating_sub(1).max(2);
+                p.attrs.nlink = p.num_links;
+            }
+        }
+        self.remove_subtree(child);
+        self.touch(parent);
+        self.mark_dirty(parent);
+    }
+
+    pub fn op_unlink(&mut self, parent: u64, name: &OsStr, uid: u32, gid: u32) -> Result<(), c_int> {
+        self.writable_dir(parent, uid, gid)?;
+        let child = self.find_child(parent, name).ok_or(ENOENT)?;
+        if matches!(self.get_inode(child), Some(Inode::DirectoryInode(_))) {
+            return Err(EISDIR);
+        }
+        self.remove_entry(parent, child);
+        Ok(())
+    }
+
+    pub fn op_rmdir(&mut self, parent: u64, name: &OsStr, uid: u32, gid: u32) -> Result<(), c_int> {
+        if name == "." {
+            return Err(EINVAL);
+        }
+        if name == ".." {
+            return Err(ENOTEMPTY);
+        }
+        self.writable_dir(parent, uid, gid)?;
+        let child = self.find_child(parent, name).ok_or(ENOENT)?;
+        match self.get_inode(child) {
+            Some(Inode::DirectoryInode(d)) if !d.contents.is_empty() => return Err(ENOTEMPTY),
+            Some(Inode::DirectoryInode(_)) => {}
+            _ => return Err(ENOTDIR),
+        }
+        self.remove_entry(parent, child);
+        Ok(())
+    }
+
+    /// True if `ino` is `ancestor` or lies below it.
+    fn is_within(&self, mut ino: u64, ancestor: u64) -> bool {
+        loop {
+            if ino == ancestor {
+                return true;
+            }
+            match self.get_inode(ino) {
+                Some(n) if ino != ROOT_INO && n.parent() != 0 => ino = n.parent(),
+                _ => return false,
+            }
+        }
+    }
+
+    /// Recompute stored paths below `ino` after it moved.
+    fn repath(&mut self, ino: u64, path: String) {
+        let children = match self.get_inode_mut(ino) {
+            Some(n) => {
+                n.set_path(path.clone());
+                n.contents().clone()
+            }
+            None => return,
+        };
+        for c in children {
+            let name = match self.get_inode(c) {
+                Some(n) => n.name().clone(),
+                None => continue,
+            };
+            self.repath(c, Path::new(&path).join(name).to_string_lossy().to_string());
+        }
+    }
+
+    /// rename(2) without flags: an existing target is replaced if compatible
+    /// (file over non-directory, directory over empty directory).
+    pub fn op_rename(&mut self, parent: u64, name: &OsStr, new_parent: u64, new_name: &OsStr, uid: u32, gid: u32) -> Result<(), c_int> {
+        self.writable_dir(parent, uid, gid)?;
+        let new_parent_path = self.writable_dir(new_parent, uid, gid)?;
+        let src = self.find_child(parent, name).ok_or(ENOENT)?;
+        let new_s = new_name.to_string_lossy();
+        if new_s.is_empty() || new_s == "." || new_s == ".." || new_s.contains('/') {
+            return Err(EINVAL);
+        }
+        if new_name.len() > NAME_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        let src_is_dir = matches!(self.get_inode(src), Some(Inode::DirectoryInode(_)));
+        if src_is_dir && self.is_within(new_parent, src) {
+            return Err(EINVAL);
+        }
+        if let Some(dst) = self.find_child(new_parent, new_name) {
+            if dst == src {
+                return Ok(());
+            }
+            match (src_is_dir, self.get_inode(dst)) {
+                (true, Some(Inode::DirectoryInode(d))) if !d.contents.is_empty() => return Err(ENOTEMPTY),
+                (true, Some(Inode::DirectoryInode(_))) => {}
+                (true, _) => return Err(ENOTDIR),
+                (false, Some(Inode::DirectoryInode(_))) => return Err(EISDIR),
+                (false, _) => {}
+            }
+            self.remove_entry(new_parent, dst);
+        }
+        // Mark the old parent chain before the move: afterwards `src` no longer leads there.
+        self.mark_dirty(parent);
+        if let Some(Inode::DirectoryInode(p)) = self.get_inode_mut(parent) {
+            p.contents.retain(|c| *c != src);
+            if src_is_dir && parent != new_parent {
+                p.num_links = p.num_links.saturating_sub(1).max(2);
+                p.attrs.nlink = p.num_links;
+            }
+        }
+        if let Some(Inode::DirectoryInode(p)) = self.get_inode_mut(new_parent) {
+            p.contents.push(src);
+            if src_is_dir && parent != new_parent {
+                p.num_links += 1;
+                p.attrs.nlink = p.num_links;
+            }
+        }
+        if let Some(n) = self.get_inode_mut(src) {
+            n.set_parent(new_parent);
+            n.set_name(new_s.to_string());
+            let mut a = *n.attrs();
+            a.ctime = SystemTime::now();
+            n.set_attrs(a);
+        }
+        self.repath(src, Path::new(&new_parent_path).join(new_name).to_string_lossy().to_string());
+        self.touch(parent);
+        self.touch(new_parent);
+        self.mark_dirty(src);
+        Ok(())
+    }
+
+    pub fn statfs_values(&self) -> StatfsValues {
+        let bsize = CHUNK_SIZE as u64;
+        let used: u64 = self.tree.values().map(|n| n.data().len() as u64).sum::<u64>().div_ceil(bsize);
+        let bfree = STATFS_BLOCKS.saturating_sub(used);
+        StatfsValues {
+            blocks: STATFS_BLOCKS,
+            bfree,
+            bavail: bfree,
+            files: STATFS_FILES,
+            ffree: STATFS_FILES.saturating_sub(self.tree.len() as u64),
+            bsize: bsize as u32,
+            namelen: NAME_MAX as u32,
+            frsize: bsize as u32,
+        }
+    }
+}
+
+fn blocks_for(size: u64, block_size: u32) -> u64 {
+    size.div_ceil(block_size as u64)
+}
+
+/// Classic owner/group/other permission check; root may do anything.
+fn perm_allows(a: &FileAttr, req_uid: u32, req_gid: u32, bit: u16) -> bool {
+    if req_uid == 0 {
+        return true;
+    }
+    let perm = a.perm;
+    let class = if req_uid == a.uid {
+        perm >> 6
+    } else if req_gid == a.gid {
+        perm >> 3
+    } else {
+        perm
+    };
+    class & bit != 0
 }
 
 /// Accumulates blobs while walking the tree in `snapshot`.
@@ -508,635 +903,10 @@ fn time_from_pair((secs, nanos): (i64, u32)) -> SystemTime {
     }
 }
 
-impl Filesystem for TreeFilesystem {
-    fn getattr(&mut self, __req: &Request, ino: u64, reply: ReplyAttr) {
-        info!("getattr(ino={})", ino);
-        let attrs = match self.get_inode(ino) {
-            Some(a) => *a.attrs(),
-            None => {
-                reply.error(ENOENT);
-                return;
-            },
-        };
-        let ttl = Duration::from_secs(1);
-        reply.attr(&ttl, &attrs);
-    }
-
-    fn readdir(&mut self, _req: &Request, ino: u64, fh: u64, offset: i64, mut reply: ReplyDirectory) {
-        info!("readdir(ino={}, fh={}, offset={})", ino, fh, offset);
-        // TODO: Add permissions checks to readdir. 
-        // Must have execute on dir for either owner (and be owner), group (and be in group), or
-        // other 
-        //TODO: Fix this by inferring . and .. based upon tree
-        let dir_inode = self.get_inode(ino).unwrap();//match self.get_inode(ino).unwrap() {
-        //dbg!(dir_inode);
-        let dir_contents = dir_inode.contents().clone();
-        if offset == 0 {
-            let _ = reply.add(dir_inode.inode_num(), 0, FileType::Directory, &Path::new("."));
-            let _ = reply.add(dir_inode.inode_num(), 1, FileType::Directory, &Path::new(".."));
-
-            for (idx, cur_ino) in dir_contents.iter().skip(offset as usize).enumerate() {
-                let ino_data = match self.get_inode(*cur_ino) {
-                    Some(a) => a.clone(),
-                    None => todo!(),
-                };
-                //dbg!(ino_data.clone());
-                info!("\tkey={}, inode={}, offset={}", ino_data.name(), ino_data.inode_num(), offset);
-                let _ = reply.add(ino_data.inode_num(), (idx as i64) + 2, ino_data.attrs().kind, &Path::new(ino_data.name()));
-            }
-        }
-        reply.ok();
-    }
-
-    fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        info!("lookup(parent={}, name={})", parent, name.to_string_lossy());
-
-        let parent_ino = match self.get_inode(parent) {
-            Some(a) => match a {
-                Inode::FileInode(ref b) => Inode::FileInode(b.clone()),
-                Inode::DirectoryInode(ref c) => Inode::DirectoryInode(c.clone()),
-		Inode::LinkInode(ref c) => Inode::LinkInode(c.clone()),
-            },
-            None => {
-                info!("Could not find parent during lookup");
-                reply.error(ENOENT);
-                return;
-            },
-        };
-
-        //TODO Add permissions check here
-
-        for child_ino in parent_ino.contents() {
-            let child = match self.get_inode(*child_ino) {
-                Some(a) => a.clone(),
-                None => continue,
-            };
-
-            if *child.name() == name.to_string_lossy() {
-                let ttl = Duration::from_secs(1);
-                reply.entry(&ttl, child.attrs(), 0);
-                return;
-            }
-        }
-        reply.error(ENOENT);
-    }
-
-    fn read(&mut self, req: &Request, ino: u64, fh: u64, offset: i64, size: u32, flags: i32, _lock: Option<u64>, reply: ReplyData) {
-        info!("read(ino={}, fh={}, offset={}, size={}, flags={})", ino, fh, offset, size, flags);
-
-        // Symlinks are never read here: the kernel resolves them via readlink.
-        let ino_data = match self.get_inode(ino) {
-            Some(a) => a.clone(),
-            None => {
-                info!("EPERM");
-                reply.error(EPERM);
-                return;
-            },
-        };
-
-
-        if self.can_read(ino_data.attrs().perm, ino_data.attrs().uid, ino_data.attrs().gid, req.uid(), req.gid()) {
-            let file_data = ino_data.data().as_slice();
-            let mut end = (offset + (size as i64)) as usize;
-            if (file_data.len()) < end   {
-                end = file_data.len();
-            }
-            reply.data(&file_data[(offset as usize)..end]);
-        } else {
-            reply.error(EACCES);
-            info!("Can't read")
-        }
-    }
-
-    fn open(&mut self, req: &Request, inode: u64, flags: i32, reply: ReplyOpen) {
-        info!("Open started");
-        let acc = flags & O_ACCMODE;
-        let mut mode: c_int;
-
-        let (read_allowed, write_allowed, exec_allowed) = match acc {
-            O_RDONLY => {
-                let r = true;
-                mode = R_OK;
-                // This is undefined behavior; so we bail
-                if flags & libc::O_TRUNC != 0 {
-                    reply.error(EACCES);
-                    return;
-                }
-                if flags & FMODE_EXEC != 0{
-                    mode = X_OK;
-                }
-                (r, false, false)
-            },
-            O_WRONLY => {
-                mode = W_OK;
-                (false, true, false)
-            },
-            O_RDWR => {
-                mode = R_OK | W_OK;
-                (true, true, false)
-            },
-            _ => {
-                reply.error(EINVAL);
-                return;
-            }
-        };
-
-        info!("open(inode={}, flags={}, mode={}, acc={})", inode, flags, mode, acc);
-
-        let ino_data = match self.get_inode(inode) {
-            Some(Inode::LinkInode(_)) => {
-                // The kernel follows symlinks itself; opening the link inode is O_PATH-like.
-                reply.error(libc::ELOOP);
-                return;
-            },
-            Some(a) => a.clone(),
-            None => {
-                reply.error(ENOSYS);
-                return;
-            },
-        };
-
-        let mut perms_match = true;
-        if read_allowed {
-            if !self.can_read(ino_data.attrs().perm, ino_data.attrs().uid, ino_data.attrs().gid, req.uid(), req.gid()) {
-                perms_match = false;
-            }
-        }
-
-        if write_allowed {
-            if !self.can_write(ino_data.attrs().perm, ino_data.attrs().uid, ino_data.attrs().gid, req.uid(), req.gid()) {
-                perms_match = false;
-            }
-        }
-
-        if exec_allowed {
-            if !self.can_execute(ino_data.attrs().perm, ino_data.attrs().uid, ino_data.attrs().gid, req.uid(), req.gid()) {
-                perms_match = false;
-            }
-        }
-        
-        if perms_match {
-            // Using FOPEN_DIRECT_IO seems to cause an infinite loop when catting a file. Its
-            // weird
-            //reply.opened(self.allocate_file_handle(inode, read_allowed, write_allowed), FOPEN_DIRECT_IO);
-            reply.opened(self.allocate_file_handle(inode, read_allowed, write_allowed), 0);
-            return;
-        }
-        reply.error(EACCES);
-    }
-
-    fn write(&mut self, _req: &Request, inode: u64, fh: u64, offset: i64, data: &[u8], _write_flags: u32,flags: i32, _lock_owner: Option<u64>, reply: ReplyWrite) {
-        info!("write(inode={}, fh={}, offset={}, len(data)={}, flags={})", inode, fh, offset, data.len(), flags);
-        // Check if we can write:
-        if (fh & FILE_HANDLE_WRITE_BIT) == 0 {
-            reply.error(EACCES);
-            return;
-        }
-
-        let mut ino_data = match self.get_inode(inode) {
-            Some(a) => match a {
-		Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-		Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-	    },
-            None => {
-                reply.error(EBADF);
-                return;
-            },
-        };
-
-        //let cur_data = ino_data.data().as_slice();
-        //TODO: We're copying the entire buffer each time write is called; this is probably killing
-        //performance
-        // - maybe change this to directly modify the underlying data vec of the inode, instead of
-        //   copying with each block
-        // - This could be due to the fact we copy the inode, modify it, then replace it in the
-        //   'tree'
-        //let mut new_data: Vec<u8> = ino_data.data().clone();
-        //Do not define the end of the range, because this will allow it to overwrite. If you
-        //define the range as offset..offset, then it will *insert* the whole slice at offset
-
-        //new_data.splice((offset as usize).., data.iter().copied());
-        //info!("new_data.len == {}", new_data.len());
-
-        ino_data.write_data(data, offset as usize);
-        let new_length = ino_data.data().len();
-        //ino_data.set_data(new_data);
-
-        let now = SystemTime::now();
-        let mut attrs = ino_data.attrs().clone();
-        attrs.mtime = now;
-        attrs.atime = now;
-        attrs.size = new_length as u64;
-        attrs.blocks = (attrs.size + self.block_size as u64 - 1) / self.block_size as u64;
-        ino_data.set_attrs(attrs);
-
-        self.set_inode(inode, ino_data.clone());
-
-        reply.written(data.len() as u32);
-        return;
-    }
-
-    fn release(&mut self, _req: &Request<'_>, inode: u64, fh: u64, flags: i32, _lock_owner: Option<u64>, flush: bool, reply: ReplyEmpty) {
-        info!("release(inode={}, fh={}, flags={}, flush={})", inode, fh, flags, flush);
-        self.release_file_handle(inode);
-        reply.ok();
-    }
-
-    fn unlink(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        info!("unlink(parent={}, name={:?})", parent, name);
-        let mut ino_data = match self.get_inode(parent) {
-            Some(a) => match a {
-                Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-                Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-            },
-            None => {
-                reply.error(EBADF);
-                return;
-            }
-        };
-        if self.can_write(ino_data.attrs().perm, ino_data.attrs().uid, ino_data.attrs().gid, req.uid(), req.gid()) {
-
-            // Infer the path for the target
-            //let parent_path = self.get_path_by_inode(parent);
-            //let target_path = Path::new(&parent_path).join(name.to_str().expect("")).into_os_string().into_string().unwrap();
-            let now = SystemTime::now();
-            let mut ino_attrs = ino_data.attrs().clone();
-            let mut ino_contents = ino_data.contents().clone();
-
-            for ino in ino_data.contents() {
-                let cur = match self.get_inode(*ino) {
-                    Some(a) => a.clone(),
-                    None => todo!(),
-                };
-
-                if cur.name().clone() == name.to_string_lossy() {
-                    self.remove_inode(*ino);
-                     if let Some(index) = ino_contents.iter().position(|x| *x == *ino) {
-                        ino_contents.remove(index);
-                    }
-                    break;
-                }
-            }
-            //
-            // Update the metadata for the parent
-            ino_attrs.mtime = now;
-            ino_attrs.atime = now;
-            ino_data.set_attrs(ino_attrs);
-            ino_data.set_contents(ino_contents);
-
-            //Update the inode in the tree
-            self.set_inode(parent, ino_data.clone());
-            // Remove the target inode
-            reply.ok();
-            return;
-        } else {
-            reply.error(EACCES);
-            return;
-        }
-    }
-
-    fn create(&mut self, req: &Request, parent: u64, name: &OsStr, mode: u32, umask: u32, flags: i32, reply: ReplyCreate) {
-        info!("create(parent={}, name={}, mode={}, umask={} flags={})", parent, name.to_str().unwrap(), mode, umask, flags);
-        //TODO: Add multi-level path support
-        //let parent_path = self.get_path_by_inode(parent);
-        //let target_path = Path::new(parent_path).join(name.to_str().unwrap())
-        //    .into_os_string()
-        //    .into_string()
-        //    .unwrap();
-        let mut parent_inode = match self.get_inode(parent) {
-            Some(a) => a.clone(),//match a {
-	//	Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-	//	Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-	//    },
-            None => {
-                reply.error(EEXIST);
-                return;
-            },
-        };
-
-        let tmp_target_path = Path::new(parent_inode.path()).join(name);
-        let target_path = tmp_target_path.to_string_lossy();
-        
-        // Check if path exists
-        for ino in parent_inode.contents() {
-            let cur = match self.get_inode(*ino) {
-                Some(a) => a.clone(),
-                //    Inode::FileInode(b) => Inode::FileInode(b.clone()),
-                //    Inode::DirectoryInode(c) => Inode::DirectoryInode(c.clone()),
-                //},
-                None => todo!(),
-            };
-
-            if cur.path().clone() == *target_path {
-                reply.error(EEXIST);
-                return;
-            }
-        }
-
-        // Check flags for read/write (idk why yet)
-        let (read, write) = match flags & O_ACCMODE {
-            O_RDONLY => (true, false),
-            O_WRONLY => (false, true),
-            O_RDWR => (true, true),
-            _ => {
-                reply.error(EINVAL);
-                return;
-            }
-        };
-
-        // Update parent mtime and atime
-        let mut parent_attrs = parent_inode.attrs().clone();
-        let now = SystemTime::now();
-        parent_attrs.mtime = now;
-        parent_attrs.atime = now;
-        parent_inode.set_attrs(parent_attrs);
-
-        if self.can_write(parent_inode.attrs().perm, parent_inode.attrs().uid, parent_inode.attrs().gid, req.uid(), req.gid()) {
-            let target_ino = match self.create_inode(target_path.to_string(), FileType::RegularFile, mode.try_into().unwrap(), 0, req.uid(), req.gid(), parent_inode.inode_num().clone(), "".to_string()) {
-                Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-                Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-            };
-            // Update the parent's contents
-            let mut parent_contents = parent_inode.contents().clone();
-            parent_contents.push(target_ino.inode_num());
-            parent_inode.set_contents(parent_contents);
-            self.set_inode(parent, parent_inode.clone());
-
-            let fh = self.allocate_file_handle(target_ino.inode_num().clone(), read, write);
-
-            reply.created(
-                &Duration::new(0,0), 
-                &target_ino.attrs(), 
-                0, 
-                fh.clone(), 
-                0,
-            );
-            return;
-        } else {
-            reply.error(EACCES);
-            return;
-        }
-    }
-
-    fn rename(&mut self, req: &Request, parent: u64, name: &OsStr, new_parent: u64, new_name: &OsStr, flags: u32, reply: ReplyEmpty) {
-        info!("rename(parent={}, name={}, new_parent={}, new_name={}, flags={})", parent, name.to_string_lossy(), new_parent, new_name.to_string_lossy(), flags);
-        //check can_read 'name's inode
-        // check can_write new_parent
-        //let parent_path = self.get_path_by_inode(parent);
-        //let target_path = Path::new(parent_path).join(name.to_str().unwrap())
-        //    .into_os_string()
-        //    .into_string()
-        //    .unwrap();
-        //let source_path = Path::new(parent_path).join(name.to_str().unwrap())
-        //    .into_os_string()
-        //    .into_string()
-        //    .unwrap();
-        let mut parent_inode = match self.get_inode(parent) {
-            Some(a) => match a {
-                Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-                Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-            },
-            None => {
-                reply.error(EPERM);
-                return;
-            },
-        };
-        let mut new_parent_inode = match self.get_inode(new_parent) {
-            Some(a) => match a {
-                Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-                Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-            },
-            None => {
-                reply.error(EPERM);
-                return;
-            },
-        };
-
-        let tmp_source_path = Path::new(&parent_inode.path()).join(name);
-        let source_path = tmp_source_path.to_string_lossy();
-        let tmp_target_path = Path::new(&new_parent_inode.path()).join(new_name);
-        let target_path = tmp_target_path.to_string_lossy();
-
-        let mut source_ino = match self.get_inode_by_path(source_path.to_string()) {
-            Some(a) => match a {
-                Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-                Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-            },
-            None => {
-                reply.error(EPERM);
-                return;
-            },
-        };
-
-        // Make sure target path doesn't exist
-        if self.get_inode_by_path(target_path.to_string()) != None {
-            reply.error(EINVAL);
-            return;
-        }
-
-        // Check that we can read the source, and write to the new parent
-        if !self.can_read(source_ino.attrs().perm, source_ino.attrs().uid, source_ino.attrs().gid, req.uid(), req.gid()) ||
-            !self.can_write(new_parent_inode.attrs().perm, new_parent_inode.attrs().uid, new_parent_inode.attrs().gid, req.uid(), req.gid()) {
-            reply.error(EPERM);
-            return;
-        }
-
-        //update the mtime/atime of the old and new parents
-        let now = SystemTime::now();
-        let mut source_attrs = source_ino.attrs().clone();
-        let mut parent_attrs = parent_inode.attrs().clone();
-        let mut new_parent_attrs = new_parent_inode.attrs().clone();
-
-        source_attrs.mtime = now;
-        source_attrs.atime = now;
-        parent_attrs.mtime = now;
-        parent_attrs.atime = now;
-        new_parent_attrs.mtime = now;
-        new_parent_attrs.atime = now;
-
-        source_ino.set_attrs(source_attrs);
-        parent_inode.set_attrs(parent_attrs);
-        new_parent_inode.set_attrs(new_parent_attrs);
-
-        //Remove from the parent_inode's contents
-        // we use source_ino here b/c the inode number will not change
-        let mut parent_contents = parent_inode.contents().clone();
-        let mut new_parent_contents = new_parent_inode.contents().clone();
-        let source_ino_num = source_ino.inode_num().clone();
-        if let Some(index) = parent_contents.iter().position(|value| *value == source_ino_num) {
-            parent_contents.remove(index);
-        }
-        //Remove the old inode
-        self.remove_inode(source_ino_num);
-        // Add inode to the new parent only if it doesn't exist. We have to check this here in case 
-        // the source and target parents are the same, and the way we pull the separate vec's at
-        // the same time. Also its 1a and i dont feel like fixing this better
-        match new_parent_contents.iter().position(|value| *value == source_ino_num) {
-            None => new_parent_contents.push(source_ino.inode_num().clone().try_into().unwrap()),
-            Some(_) => (),
-        }
-
-        // Change the source_ino's parent
-        source_ino.set_parent(new_parent_inode.inode_num().clone());
-        // Update the path and name in the inode
-        source_ino.set_path(target_path.to_string());
-        source_ino.set_name(new_name.to_string_lossy().to_string());
-
-        // set the parent's contents
-        parent_inode.set_contents(parent_contents);
-        new_parent_inode.set_contents(new_parent_contents);
-
-        //Update the parents'inodes
-        self.set_inode(parent_inode.inode_num().clone(), parent_inode.clone());
-        self.set_inode(new_parent_inode.inode_num().clone(), new_parent_inode.clone());
-        // Insert the updated inode
-        self.set_inode(source_ino.inode_num().clone(), source_ino.clone());
-
-        reply.ok();
-
-    }
-
-    fn setattr(&mut self, req: &Request, inode: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr) {
-       info!("setattr(inode={:?}, mode={:?}, uid={:?}, gid={:?}, size={:?}, atime={:?}, mtime={:?}, fh={:?})", inode, mode, uid, gid, size, atime, mtime, fh);
-       let mut ino_data = match self.get_inode(inode) {
-           Some(a) => match a {
-               Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-               Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-           },
-           None => {
-               reply.error(EPERM);
-               return;
-           },
-       };
-
-       // Check that we can write to the file
-       if !self.can_write(ino_data.attrs().perm, ino_data.attrs().uid, ino_data.attrs().gid, req.uid(), req.gid()) {
-           reply.error(EPERM);
-           return;
-       }
-
-       let mut attrs = ino_data.attrs().clone();
-       if let Some(m) = mode {
-           attrs.perm = (m & !S_ISGID as u32) as u16;
-       }
-       if let Some(u) = uid {
-           attrs.uid = u;
-       }
-       if let Some(g) = gid {
-           attrs.gid = g;
-       }
-       if let Some(s) = size {
-           attrs.size = s;
-       }
-       if let Some(a) = atime {
-           if let TimeOrNow::Now = a {
-               attrs.atime = SystemTime::now();
-           } else if let TimeOrNow::SpecificTime(time) = a {
-               attrs.atime = time;
-           }
-       }
-       if let Some(t) = mtime {
-           if let TimeOrNow::Now = t {
-               attrs.mtime = SystemTime::now();
-           } else if let TimeOrNow::SpecificTime(time) = t {
-               attrs.mtime = time;
-           }
-       }
-
-       ino_data.set_attrs(attrs.clone());
-
-       self.set_inode(ino_data.inode_num(), ino_data.clone());
-       reply.attr(&Duration::new(0, 0), &ino_data.attrs());
-    }
-
-    fn symlink(&mut self, req: &Request, parent: u64, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
-        info!("symlink(parent={}, link_name={}, target={})", parent, link_name.to_string_lossy(), target.to_string_lossy());
-        if let Some(parent_ino) = self.get_inode(parent) {
-            if self.can_write(parent_ino.attrs().perm, parent_ino.attrs().uid, parent_ino.attrs().gid, req.uid(), req.gid()) {
-                let path = Path::new(parent_ino.path()).join(link_name);
-                // POSIX: the target is stored verbatim and never resolved here.
-                let target_text = target.to_string_lossy().to_string();
-                let link = self.create_symlink(path.to_string_lossy().to_string(),
-                                               0o777,
-                                               target_text.len() as u64,
-                                               req.uid(),
-                                               req.gid(),
-                                               parent,
-                                               target_text,
-                );
-                reply.entry(&Duration::new(0, 0), &link.attrs(), 0);
-            } else {
-                reply.error(EACCES);
-            }
-        } else {
-            info!("Could not find parent of symlink");
-            reply.error(EPERM);
-        }
-    }
-
-    fn readlink(&mut self, _req: &Request, inode: u64, reply: ReplyData) {
-        info!("readlink(inode={})", inode);
-        match self.get_inode(inode) {
-            Some(Inode::LinkInode(l)) => reply.data(l.target_path.as_bytes()),
-            Some(_) => reply.error(EINVAL),
-            None => reply.error(ENOENT),
-        }
-    }
-
-
-    //fn link(&mut self, _req: &Request, inode: u64, new_parent: u64, new_name: &OsStr, reply: ReplyEntry) {
-    //    info!("link(inode={}, new_parent={}, new_name={})", inode, new_parent, new_name.to_string_lossy());
-    //    reply.error(ENOSYS);
-    //}
-
-
-    //fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-    //    info!("rmdir(parent={}, name={})", parent, name.to_string_lossy());
-    //    reply.error(ENOSYS);
-    //}
-
-    //fn mkdir(&mut self, _req: &Request, parent: u64, name: &OsStr, mut mode: u32, _umask: u32, reply: ReplyEntry) {
-    //    info!("mkdir(parent={}, name={}, mode={})", parent, name.to_string_lossy(), mode);
-    //    reply.error(ENOSYS);
-    //}
-
-    //fn access(&mut self, _req: &Request, inode: u64, mask: i32, reply: ReplyEmpty) {
-    //    info!("access(inode={}, mask={})", inode, mask);
-    //    reply.error(ENOSYS);
-    //}
-
-    //fn opendir(&mut self, __req: &Request, inode: u64, flags: i32, reply: ReplyOpen) {
-    //    info!("opendir(inode={}, flags={})", inode, flags);
-    //    reply.error(ENOSYS);
-    //}
-
-    //fn releasedir(&mut self, __req: &Request<'_>, inode: u64, _fh: u64, _flags: i32, reply: ReplyEmpty) {
-    //    info!("releasedir(inode={})", inode);
-    //    reply.error(ENOSYS);
-    //}
-
-    //fn statfs(&mut self, __req: &Request, ino: u64, reply: ReplyStatfs) {
-    //    info!("statfs(inode={})", ino);
-    //    reply.error(ENOSYS);
-    //}
-
-    //fn fallocate(&mut self, __req: &Request<'_>, inode: u64, _fh: u64, offset: i64, length: i64, mode: i32, reply: ReplyEmpty) {
-    //    info!("fallocate(inode={}, offset={}, length={}, mode={})", inode, offset, length, mode);
-    //    reply.error(ENOSYS);
-    //}
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{chunk_data, BlobId, BlobStore, Kind};
+    use dnsfs_rs::store::{chunk_data, BlobId, BlobStore, Kind};
     use std::collections::HashSet;
 
     #[derive(Debug, PartialEq)]
@@ -1190,7 +960,7 @@ mod tests {
 
     fn set_file_data(fs: &mut TreeFilesystem, ino: u64, data: &[u8]) {
         let mut node = fs.get_inode(ino).unwrap().clone();
-        node.set_data(data.to_vec());
+        node.set_data(data.to_vec()).unwrap();
         let mut a = *node.attrs();
         a.size = data.len() as u64;
         node.set_attrs(a);
@@ -1207,7 +977,7 @@ mod tests {
         fs.create_symlink(path, 0o777, target.len() as u64, 1000, 1000, parent, target.to_string()).inode_num()
     }
 
-    fn store_of(snap: &crate::store::Snapshot) -> BlobStore {
+    fn store_of(snap: &dnsfs_rs::store::Snapshot) -> BlobStore {
         BlobStore { blobs: snap.new_blobs.iter().map(|b| (b.id.clone(), b.bytes.clone())).collect() }
     }
 
@@ -1291,7 +1061,7 @@ mod tests {
         let b: HashSet<BlobId> = second.new_blobs.iter().map(|b| b.id.clone()).collect();
         assert_eq!(a, b);
         for blob in &second.new_blobs {
-            assert_eq!(crate::store::hash_bytes(&blob.bytes), blob.id.hash);
+            assert_eq!(dnsfs_rs::store::hash_bytes(&blob.bytes), blob.id.hash);
         }
     }
 
@@ -1357,6 +1127,201 @@ mod tests {
             add_file(&mut fs, 1, &format!("{:040}", i), b"", 0o644);
         }
         assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
+        assert_eq!(fs.too_large_dir(), Some(true));
+    }
+
+    fn data_of(fs: &TreeFilesystem, ino: u64) -> Vec<u8> {
+        fs.get_inode(ino).unwrap().data().clone()
+    }
+
+    fn child(fs: &TreeFilesystem, parent: u64, name: &str) -> Option<u64> {
+        fs.find_child(parent, OsStr::new(name))
+    }
+
+    #[test]
+    fn write_past_eof_zero_fills() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let f = add_file(&mut fs, 1, "f", b"abc", 0o644);
+        assert_eq!(fs.op_write(f, 6, b"xy"), Ok(2));
+        assert_eq!(data_of(&fs, f), b"abc\0\0\0xy");
+        assert_eq!(fs.get_inode(f).unwrap().attrs().size, 8);
+        // overwriting inside the file keeps the rest
+        assert_eq!(fs.op_write(f, 1, b"Z"), Ok(1));
+        assert_eq!(data_of(&fs, f), b"aZc\0\0\0xy");
+        assert_eq!(fs.get_inode(f).unwrap().attrs().size, 8);
+        // a write spanning EOF extends
+        assert_eq!(fs.op_write(f, 7, b"123"), Ok(3));
+        assert_eq!(data_of(&fs, f), b"aZc\0\0\0x123");
+        // not a file
+        let d = add_dir(&mut fs, 1, "d");
+        assert_eq!(fs.op_write(d, 0, b"x"), Err(libc::EISDIR));
+        assert_eq!(fs.op_write(999, 0, b"x"), Err(libc::ENOENT));
+    }
+
+    #[test]
+    fn truncate_shorter_and_longer() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let f = add_file(&mut fs, 1, "f", b"hello world", 0o644);
+        assert_eq!(fs.op_truncate(f, 5), Ok(()));
+        assert_eq!(data_of(&fs, f), b"hello");
+        assert_eq!(fs.get_inode(f).unwrap().attrs().size, 5);
+        assert_eq!(fs.op_truncate(f, 8), Ok(()));
+        assert_eq!(data_of(&fs, f), b"hello\0\0\0");
+        assert_eq!(fs.get_inode(f).unwrap().attrs().size, 8);
+        assert_eq!(fs.op_truncate(f, 0), Ok(()));
+        assert!(data_of(&fs, f).is_empty());
+        // the snapshot stores what was truncated
+        let snap = fs.snapshot(&HashSet::new()).unwrap();
+        let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
+        assert_eq!(dump(&loaded)["/f"].content, b"");
+        let d = add_dir(&mut fs, 1, "d");
+        assert_eq!(fs.op_truncate(d, 0), Err(libc::EISDIR));
+    }
+
+    #[test]
+    fn rmdir_nonempty_enotempty() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let d = fs.op_mkdir(1, OsStr::new("d"), 0o777, 0o022, 1000, 1000).unwrap().ino;
+        assert_eq!(fs.get_inode(d).unwrap().attrs().perm, 0o755);
+        assert_eq!(fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).map(|a| a.ino), Err(libc::EEXIST));
+        let f = add_file(&mut fs, d, "f", b"x", 0o644);
+        assert_eq!(fs.op_rmdir(1, OsStr::new("d"), 1000, 1000), Err(libc::ENOTEMPTY));
+        assert_eq!(fs.op_rmdir(d, OsStr::new("f"), 1000, 1000), Err(libc::ENOTDIR));
+        assert_eq!(fs.op_rmdir(1, OsStr::new("nope"), 1000, 1000), Err(libc::ENOENT));
+        assert_eq!(fs.op_unlink(d, OsStr::new("f"), 1000, 1000), Ok(()));
+        assert!(fs.get_inode(f).is_none());
+        assert_eq!(fs.op_rmdir(1, OsStr::new("d"), 1000, 1000), Ok(()));
+        assert!(fs.get_inode(d).is_none());
+        assert_eq!(child(&fs, 1, "d"), None);
+        assert!(fs.get_inode(1).unwrap().contents().is_empty());
+        // unlink refuses directories
+        fs.op_mkdir(1, OsStr::new("e"), 0o755, 0, 1000, 1000).unwrap();
+        assert_eq!(fs.op_unlink(1, OsStr::new("e"), 1000, 1000), Err(libc::EISDIR));
+        assert_eq!(fs.op_unlink(1, OsStr::new("nope"), 1000, 1000), Err(libc::ENOENT));
+    }
+
+    #[test]
+    fn mkdir_nlink_and_parent_times() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let before = fs.get_inode(1).unwrap().attrs().nlink;
+        let old_mtime = UNIX_EPOCH;
+        let mut a = *fs.get_inode(1).unwrap().attrs();
+        a.mtime = old_mtime;
+        a.ctime = old_mtime;
+        fs.get_inode_mut(1).unwrap().set_attrs(a);
+        let d = fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).unwrap();
+        assert_eq!(d.kind, FileType::Directory);
+        assert_eq!(d.nlink, 2);
+        let root = *fs.get_inode(1).unwrap().attrs();
+        assert_eq!(root.nlink, before + 1);
+        assert!(root.mtime > old_mtime && root.ctime > old_mtime);
+        fs.op_rmdir(1, OsStr::new("d"), 1000, 1000).unwrap();
+        assert_eq!(fs.get_inode(1).unwrap().attrs().nlink, before);
+    }
+
+    #[test]
+    fn rename_dir_updates_descendant_paths() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let a = add_dir(&mut fs, 1, "a");
+        let b = add_dir(&mut fs, a, "b");
+        add_file(&mut fs, b, "f", b"x", 0o644);
+        let c = add_dir(&mut fs, 1, "c");
+        fs.op_rename(1, OsStr::new("a"), c, OsStr::new("z"), 1000, 1000).unwrap();
+        let d = dump(&fs); // asserts stored paths match the walk
+        assert!(d.contains_key("/c/z/b/f"));
+        // the moved subtree can still be renamed by name
+        fs.op_rename(b, OsStr::new("f"), 1, OsStr::new("g"), 1000, 1000).unwrap();
+        assert!(dump(&fs).contains_key("/g"));
+        assert_eq!(fs.op_rename(1, OsStr::new("nope"), 1, OsStr::new("x"), 1000, 1000), Err(libc::ENOENT));
+    }
+
+    /// Every mutation leaves the changed inode and all its ancestors (and the
+    /// old parent of a moved/removed inode) without a cached hash.
+    #[test]
+    fn mutation_marks_ancestors_dirty() {
+        let setup = || {
+            let mut fs = TreeFilesystem::empty(1000, 1000);
+            let a = add_dir(&mut fs, 1, "a");
+            let b = add_dir(&mut fs, a, "b");
+            let f = add_file(&mut fs, b, "f", b"data", 0o644);
+            let other = add_dir(&mut fs, 1, "other");
+            fs.snapshot(&HashSet::new()).unwrap();
+            assert!(!fs.is_dirty());
+            (fs, a, b, f, other)
+        };
+        let check = |fs: &TreeFilesystem, inos: &[u64], what: &str| {
+            assert!(fs.is_dirty(), "{what}: tree not dirty");
+            for i in inos {
+                assert!(!fs.hash_cache.contains_key(i), "{what}: inode {i} still cached");
+            }
+        };
+
+        let (mut fs, a, b, f, _) = setup();
+        fs.op_write(f, 0, b"X").unwrap();
+        check(&fs, &[f, b, a, 1], "write");
+
+        let (mut fs, a, b, f, _) = setup();
+        fs.op_truncate(f, 1).unwrap();
+        check(&fs, &[f, b, a, 1], "truncate");
+
+        let (mut fs, a, b, f, _) = setup();
+        fs.op_setattr(f, Some(0o600), None, None, None, None, None, 1000, 1000).unwrap();
+        check(&fs, &[f, b, a, 1], "chmod");
+
+        let (mut fs, a, b, _, _) = setup();
+        fs.op_create(b, OsStr::new("new"), 0o644, 0, 1000, 1000).unwrap();
+        check(&fs, &[b, a, 1], "create");
+
+        let (mut fs, a, b, _, _) = setup();
+        fs.op_unlink(b, OsStr::new("f"), 1000, 1000).unwrap();
+        check(&fs, &[b, a, 1], "unlink");
+
+        let (mut fs, a, b, _, other) = setup();
+        fs.op_rename(b, OsStr::new("f"), other, OsStr::new("g"), 1000, 1000).unwrap();
+        check(&fs, &[b, a, other, 1], "rename");
+
+        let (mut fs, a, b, _, _) = setup();
+        fs.op_symlink(b, OsStr::new("l"), Path::new("f"), 1000, 1000).unwrap();
+        check(&fs, &[b, a, 1], "symlink");
+
+        let (mut fs, a, b, _, _) = setup();
+        fs.op_mkdir(b, OsStr::new("m"), 0o755, 0, 1000, 1000).unwrap();
+        check(&fs, &[b, a, 1], "mkdir");
+
+        let (mut fs, a, _, _, _) = setup();
+        fs.op_unlink(fs.find_child(a, OsStr::new("b")).unwrap(), OsStr::new("f"), 1000, 1000).unwrap();
+        fs.snapshot(&HashSet::new()).unwrap();
+        fs.op_rmdir(a, OsStr::new("b"), 1000, 1000).unwrap();
+        check(&fs, &[a, 1], "rmdir");
+
+        // and the next snapshot reflects the change
+        let (mut fs, _, _, f, _) = setup();
+        let before = fs.snapshot(&HashSet::new()).unwrap().root;
+        fs.op_write(f, 0, b"Y").unwrap();
+        assert_ne!(fs.snapshot(&HashSet::new()).unwrap().root, before);
+    }
+
+    #[test]
+    fn read_only_ops_do_not_mark_dirty() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let f = add_file(&mut fs, 1, "f", b"data", 0o644);
+        fs.snapshot(&HashSet::new()).unwrap();
+        assert_eq!(fs.op_read(f, 0, 100), Ok(b"data".to_vec()));
+        assert_eq!(fs.op_read(f, 2, 100), Ok(b"ta".to_vec()));
+        assert_eq!(fs.op_read(f, 100, 10), Ok(Vec::new()));
+        assert!(!fs.is_dirty());
+        // failed mutations do not either
+        assert!(fs.op_mkdir(1, OsStr::new("f"), 0o755, 0, 1000, 1000).is_err());
+        assert!(fs.op_rmdir(1, OsStr::new("missing"), 1000, 1000).is_err());
+        assert!(!fs.is_dirty());
+    }
+
+    #[test]
+    fn statfs_values() {
+        let s = TreeFilesystem::empty(1000, 1000).statfs_values();
+        assert_eq!(s.bsize, 8192);
+        assert_eq!(s.namelen, 255);
+        assert!(s.blocks >= s.bfree && s.bfree >= s.bavail);
     }
 
     #[test]
