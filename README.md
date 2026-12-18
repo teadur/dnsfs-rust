@@ -131,10 +131,10 @@ files, so you can merge by hand. It writes nothing to DNS.
 
 ## Known limitations
 
-- While the DNS server is unreachable, filesystem operations can stall for
-  tens of seconds at a time: the tree is locked while a flush or lease renewal
-  waits on DNS timeouts. Unmounting can fail with `EBUSY` meanwhile; retry the
-  unmount.
+- While the DNS server is unreachable, `fsync` and closing a file you wrote
+  wait for the save to succeed or time out (tens of seconds). Other operations
+  on the mount keep working meanwhile; the unsaved changes go out with the
+  next successful save.
 - A signal (Ctrl-C) during startup, before the mount is up, leaves the lease
   held until it expires; the next writable mount is refused until then (or use
   `--force`).

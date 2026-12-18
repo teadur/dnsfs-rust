@@ -1,23 +1,39 @@
 //! Mounting: the FUSE adapter (`DnsFs`) around the in-memory tree and the DNS
-//! backend, flushing (`flush_now`), the background flush and lease threads,
-//! and `run_mount`.
+//! backend, flushing (`flush_now`), the background flush, lease and fsync
+//! threads, and `run_mount`.
 //!
-//! Locking: everything lives in one `Shared` behind `Arc<Mutex<_>>`. FUSE
-//! requests (fuser runs them on one thread), the flush timer and the lease
-//! thread all take that lock. A flush holds it while it talks to DNS: the
-//! filesystem has a single writer and the tree must not change between
-//! snapshot and commit. The lease thread also holds it for its renew call; a
-//! renewal therefore waits for a running flush. Flushes are bounded by the
-//! DNS timeouts per batch, so with the default lease (60 s, renewed every
-//! 20 s) this leaves a wide margin; a renewal that cannot get through before
-//! our own expiry turns the mount read-only (`LeaseLost`). No thread sleeps
-//! while holding the lock.
+//! Locking: `Shared` holds two locks.
+//!
+//! - `fs` (`FsState`): the tree, plus a copy of the backend state for the
+//!   read-only checks. FUSE requests take only this lock, and nobody talks
+//!   to DNS while holding it, so the filesystem stays responsive while the
+//!   server is slow or down.
+//! - `dns` (`DnsState`): the backend. Every DNS call (commit, GC, lease
+//!   renewal, release) runs under this lock, which serialises them.
+//!
+//! Lock order: `dns` before `fs`, never the other way round. A flush holds
+//! `dns` throughout and takes `fs` only briefly: to snapshot the tree (the
+//! snapshot reads `backend.known`, which only changes under `dns`, so no
+//! upload or GC can slip in between), then again to record the outcome.
+//! Changes made while a commit is in flight mark the tree dirty again and go
+//! out with the next flush.
+//!
+//! fuser serves requests on one thread, so `fsync`, `fsyncdir` and the flush
+//! on `close` hand their reply to a flush worker instead of committing
+//! inline; requests queued while a flush runs share the next one.
+//!
+//! The lease thread's renewal waits for a running flush (both need `dns`).
+//! Flushes are bounded by the DNS timeouts per batch, so with the default
+//! lease (60 s, renewed every 20 s) this leaves a wide margin; a renewal that
+//! cannot get through before our own expiry turns the mount read-only
+//! (`LeaseLost`). No thread sleeps while holding a lock.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,17 +73,38 @@ pub struct MountOptions {
     pub allow_other: bool,
 }
 
-/// State shared by the FUSE thread, the flush timer and the lease thread.
-pub struct Shared {
+/// The tree side of `Shared`: everything FUSE requests touch.
+pub struct FsState {
     pub tree: TreeFilesystem,
+    /// `backend.state` as of the last DNS call; updated under both locks.
+    pub state: State,
+    /// A snapshot was taken (so the tree reads clean) but is not committed:
+    /// its commit is running or failed.
+    needs_commit: bool,
+    /// File handles that wrote since their last `flush`.
+    written: HashSet<u64>,
+}
+
+impl FsState {
+    /// True if the tree holds changes that are not committed.
+    pub fn unsaved(&self) -> bool {
+        self.tree.is_dirty() || self.needs_commit
+    }
+
+    fn check_writable(&self) -> Result<(), c_int> {
+        match self.state {
+            State::Writable => Ok(()),
+            State::ReadOnly | State::LeaseLost => Err(EROFS),
+        }
+    }
+}
+
+/// The DNS side of `Shared`: the backend and what the mount reports at exit.
+pub struct DnsState {
     pub backend: Backend,
     /// Process exit code once unmounted: 1 if changes could not be saved.
     pub exit_code: i32,
     pub last_error: Option<String>,
-    /// A snapshot was taken (so the tree reads clean) but its commit failed.
-    needs_commit: bool,
-    /// File handles that wrote since their last `flush`.
-    written: HashSet<u64>,
     recovery_dir: PathBuf,
     /// The recovery file written for the unsaved changes, if any (written once).
     recovery_written: Option<PathBuf>,
@@ -75,47 +112,21 @@ pub struct Shared {
     destroyed: bool,
 }
 
-impl Shared {
-    pub fn new(tree: TreeFilesystem, backend: Backend, recovery_dir: PathBuf) -> Self {
-        Shared {
-            tree,
-            backend,
-            exit_code: 0,
-            last_error: None,
-            needs_commit: false,
-            written: HashSet::new(),
-            recovery_dir,
-            recovery_written: None,
-            destroyed: false,
-        }
-    }
-
-    /// True if the tree holds changes that are not committed.
-    pub fn unsaved(&self) -> bool {
-        self.tree.is_dirty() || self.needs_commit
-    }
-
-    fn check_writable(&self) -> Result<(), c_int> {
-        match self.backend.state {
-            State::Writable => Ok(()),
-            State::ReadOnly | State::LeaseLost => Err(EROFS),
-        }
-    }
-
-    /// Write the unsaved changes to a recovery file (once per mount) and report
-    /// its path at error level and on stderr. Sets `exit_code` to 1.
-    pub fn save_recovery(&mut self) -> Option<PathBuf> {
+impl DnsState {
+    /// Write the unsaved changes of `fs` to a recovery file (once per mount)
+    /// and report its path at error level and on stderr. Sets `exit_code` to 1.
+    pub fn save_recovery(&mut self, fs: &mut FsState) -> Option<PathBuf> {
         if let Some(p) = &self.recovery_written {
             return Some(p.clone());
         }
-        if !self.unsaved() {
+        if !fs.unsaved() {
             return None;
         }
         self.exit_code = 1;
         // Empty `known`: the file must carry every object of the tree, since
         // another writer may garbage-collect what we uploaded. Uncapped: an
         // object too large for DNS must not cost the user all unsaved work.
-        let snap = match self.tree.snapshot_uncapped(&HashSet::new()) {
+        let snap = match fs.tree.snapshot_uncapped(&HashSet::new()) {
             Ok(s) => s,
             Err(e) => {
                 error!("cannot save unsaved changes: {e}");
@@ -123,7 +134,7 @@ impl Shared {
                 return None;
             }
         };
-        self.needs_commit = true; // the snapshot made the tree read clean
+        fs.needs_commit = true; // the snapshot made the tree read clean
         let file = self.backend.recovery_file(&snap);
         match recovery::write(&self.recovery_dir, &file) {
             Ok(p) => {
@@ -138,6 +149,47 @@ impl Shared {
                 None
             }
         }
+    }
+}
+
+/// State shared by the FUSE thread and the flush timer, lease and fsync
+/// threads. See the module docs for the locking rules.
+pub struct Shared {
+    fs: Mutex<FsState>,
+    dns: Mutex<DnsState>,
+}
+
+impl Shared {
+    pub fn new(tree: TreeFilesystem, backend: Backend, recovery_dir: PathBuf) -> Self {
+        Shared {
+            fs: Mutex::new(FsState { tree, state: backend.state, needs_commit: false, written: HashSet::new() }),
+            dns: Mutex::new(DnsState {
+                backend,
+                exit_code: 0,
+                last_error: None,
+                recovery_dir,
+                recovery_written: None,
+                destroyed: false,
+            }),
+        }
+    }
+
+    /// The tree lock. Never take `dns` while holding it.
+    pub fn fs(&self) -> MutexGuard<'_, FsState> {
+        self.fs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The DNS lock; may wait for a running DNS call.
+    pub fn dns(&self) -> MutexGuard<'_, DnsState> {
+        self.dns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Write a recovery file for the unsaved changes (see `DnsState::save_recovery`).
+    #[cfg(test)]
+    pub fn save_recovery(&self) -> Option<PathBuf> {
+        let mut d = self.dns();
+        let r = d.save_recovery(&mut self.fs());
+        r
     }
 }
 
@@ -179,53 +231,62 @@ impl fmt::Display for FlushError {
 /// Commit the tree if it has unsaved changes: snapshot, upload, commit `_root`,
 /// then GC (a GC failure is only logged). On failure the changes stay unsaved
 /// and the next flush retries; on a lost lease they go to a recovery file.
-pub fn flush_now(shared: &mut Shared) -> Result<(), FlushError> {
-    if !shared.unsaved() {
-        return Ok(());
-    }
-    match shared.backend.state {
-        State::Writable => {}
-        State::LeaseLost => {
-            shared.save_recovery();
-            return Err(FlushError::Commit(CommitError::LeaseLost));
+///
+/// The tree lock is held only for the snapshot and to record the outcome;
+/// the DNS calls run with just the DNS lock held.
+pub fn flush_now(shared: &Shared) -> Result<(), FlushError> {
+    let mut d = shared.dns();
+    let snap = {
+        let mut f = shared.fs();
+        f.state = d.backend.state;
+        if !f.unsaved() {
+            return Ok(());
         }
-        State::ReadOnly => return Err(FlushError::Commit(CommitError::ReadOnly)),
-    }
-    let snap = match shared.tree.snapshot(&shared.backend.known) {
-        Ok(s) => s,
-        Err(e) => {
-            shared.needs_commit = true;
-            shared.last_error = Some(e.to_string());
-            return Err(match e {
-                StoreError::TooLarge(_) => FlushError::TooLarge { dir: shared.tree.too_large_dir().unwrap_or(false) },
-                e => FlushError::Store(e),
-            });
+        match d.backend.state {
+            State::Writable => {}
+            State::LeaseLost => {
+                d.save_recovery(&mut f);
+                return Err(FlushError::Commit(CommitError::LeaseLost));
+            }
+            State::ReadOnly => return Err(FlushError::Commit(CommitError::ReadOnly)),
+        }
+        // Until the commit lands, the tree is unsaved even though it reads clean.
+        f.needs_commit = true;
+        match f.tree.snapshot(&d.backend.known) {
+            Ok(s) => s,
+            Err(e) => {
+                d.last_error = Some(e.to_string());
+                return Err(match e {
+                    StoreError::TooLarge(_) => FlushError::TooLarge { dir: f.tree.too_large_dir().unwrap_or(false) },
+                    e => FlushError::Store(e),
+                });
+            }
         }
     };
-    match shared.backend.commit(&snap) {
+    let result = match d.backend.commit(&snap) {
         Ok(()) => {
-            shared.needs_commit = false;
-            shared.last_error = None;
+            // Changes made meanwhile have marked the tree dirty again.
+            shared.fs().needs_commit = false;
+            d.last_error = None;
             debug!("committed root {}", snap.root);
-            if let Err(e) = shared.backend.gc(&snap.reachable) {
+            if let Err(e) = d.backend.gc(&snap.reachable) {
                 warn!("garbage collection after commit failed: {e}");
             }
             Ok(())
         }
         Err(e) => {
-            shared.needs_commit = true;
-            shared.last_error = Some(e.to_string());
+            d.last_error = Some(e.to_string());
             if matches!(e, CommitError::LeaseLost) {
-                error!("write lease on zone {} lost; the mount is read-only now", shared.backend.zone);
-                shared.save_recovery();
+                error!("write lease on zone {} lost; the mount is read-only now", d.backend.zone);
+                let mut f = shared.fs();
+                f.state = d.backend.state;
+                d.save_recovery(&mut f);
             }
             Err(FlushError::Commit(e))
         }
-    }
-}
-
-fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    shared.fs().state = d.backend.state;
+    result
 }
 
 /// Sleep for `d` unless `stop` is raised first; true if stopped.
@@ -247,11 +308,14 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn flush_timer(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, interval: Duration) {
+fn flush_timer(shared: Arc<Shared>, stop: Arc<AtomicBool>, interval: Duration) {
     while !sleep_or_stop(&stop, interval) {
-        let mut sh = lock(&shared);
-        if sh.backend.state == State::Writable && sh.unsaved() {
-            if let Err(e) = flush_now(&mut sh) {
+        let due = {
+            let f = shared.fs();
+            f.state == State::Writable && f.unsaved()
+        };
+        if due {
+            if let Err(e) = flush_now(&shared) {
                 warn!("background flush failed: {e}");
             }
         }
@@ -261,60 +325,98 @@ fn flush_timer(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, interval: Dura
 /// One lease-thread tick: renew; on loss (or our own expiry passing without a
 /// renewal) turn read-only and save unsaved changes. Returns false once the
 /// lease is gone for good.
-fn lease_tick(sh: &mut Shared) -> bool {
-    match sh.backend.state {
-        State::Writable => {}
-        State::LeaseLost => {
-            sh.save_recovery();
-            return false;
-        }
-        State::ReadOnly => return false,
-    }
-    match sh.backend.renew_lease() {
-        Ok(()) => {
-            debug!("lease renewed");
-            true
-        }
-        Err(CommitError::LeaseLost) => {
-            error!("write lease on zone {} lost; the mount is read-only now", sh.backend.zone);
-            sh.save_recovery();
-            false
-        }
-        Err(e) => {
-            warn!("renewing the write lease failed: {e}");
-            let expires = sh.backend.lease.as_ref().map(|l| l.expires).unwrap_or(0);
-            if unix_now() >= expires {
-                error!("write lease on zone {} expired without renewal; the mount is read-only now", sh.backend.zone);
-                sh.backend.state = State::LeaseLost;
-                sh.save_recovery();
-                return false;
+fn lease_tick(shared: &Shared) -> bool {
+    let mut d = shared.dns();
+    let keep = match d.backend.state {
+        State::Writable => match d.backend.renew_lease() {
+            Ok(()) => {
+                debug!("lease renewed");
+                true
             }
-            true
-        }
+            Err(CommitError::LeaseLost) => {
+                error!("write lease on zone {} lost; the mount is read-only now", d.backend.zone);
+                false
+            }
+            Err(e) => {
+                warn!("renewing the write lease failed: {e}");
+                let expires = d.backend.lease.as_ref().map(|l| l.expires).unwrap_or(0);
+                if unix_now() >= expires {
+                    error!(
+                        "write lease on zone {} expired without renewal; the mount is read-only now",
+                        d.backend.zone
+                    );
+                    d.backend.state = State::LeaseLost;
+                    false
+                } else {
+                    true
+                }
+            }
+        },
+        State::LeaseLost | State::ReadOnly => false,
+    };
+    let mut f = shared.fs();
+    f.state = d.backend.state;
+    if d.backend.state == State::LeaseLost {
+        d.save_recovery(&mut f);
     }
+    keep
 }
 
-fn lease_keeper(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, every: Duration) {
+fn lease_keeper(shared: Arc<Shared>, stop: Arc<AtomicBool>, every: Duration) {
     while !sleep_or_stop(&stop, every) {
-        if !lease_tick(&mut lock(&shared)) {
+        if !lease_tick(&shared) {
             break;
         }
     }
 }
 
+/// A flush requested by `fsync`, `fsyncdir` or `close`, answered once a
+/// flush started after the request has finished.
+struct FlushJob {
+    reply: ReplyEmpty,
+    what: &'static str,
+}
+
+fn answer(job: FlushJob, r: &Result<(), FlushError>) {
+    match r {
+        Ok(()) => job.reply.ok(),
+        Err(e) => {
+            warn!("{} failed: {e}", job.what);
+            job.reply.error(e.errno())
+        }
+    }
+}
+
+/// Runs flushes for queued jobs off the FUSE thread. Every job waiting when
+/// a flush starts is answered with that flush's outcome: the snapshot is
+/// taken after they were queued, so it covers their writes.
+fn flush_worker(shared: Arc<Shared>, rx: Receiver<FlushJob>) {
+    while let Ok(first) = rx.recv() {
+        let jobs: Vec<FlushJob> = std::iter::once(first).chain(rx.try_iter()).collect();
+        let r = flush_now(&shared);
+        for job in jobs {
+            answer(job, &r);
+        }
+    }
+}
+
 /// The mounted filesystem: FUSE requests → `TreeFilesystem`, guarded by the
-/// backend state, with flushing on `fsync`/`flush`/`destroy` and two threads.
+/// backend state, with flushing on `fsync`/`flush`/`destroy` and three threads.
 pub struct DnsFs {
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<Shared>,
     flush_interval: Duration,
     timer_stop: Arc<AtomicBool>,
     lease_stop: Arc<AtomicBool>,
     timer: Option<JoinHandle<()>>,
     lease: Option<JoinHandle<()>>,
+    flush_tx: Option<Sender<FlushJob>>,
+    flusher: Option<JoinHandle<()>>,
 }
 
 impl DnsFs {
-    pub fn new(shared: Arc<Mutex<Shared>>, flush_interval: Duration) -> Self {
+    pub fn new(shared: Arc<Shared>, flush_interval: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let s = shared.clone();
         DnsFs {
             shared,
             flush_interval,
@@ -322,22 +424,41 @@ impl DnsFs {
             lease_stop: Arc::new(AtomicBool::new(false)),
             timer: None,
             lease: None,
+            flush_tx: Some(tx),
+            flusher: Some(thread::spawn(move || flush_worker(s, rx))),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Shared> {
-        lock(&self.shared)
+    fn fs(&self) -> MutexGuard<'_, FsState> {
+        self.shared.fs()
     }
 
     /// Run a mutating op: EROFS unless writable.
-    fn mutate<T>(&self, f: impl FnOnce(&mut Shared) -> Result<T, c_int>) -> Result<T, c_int> {
-        let mut sh = self.lock();
-        sh.check_writable()?;
-        f(&mut sh)
+    fn mutate<T>(&self, f: impl FnOnce(&mut FsState) -> Result<T, c_int>) -> Result<T, c_int> {
+        let mut fs = self.fs();
+        fs.check_writable()?;
+        f(&mut fs)
+    }
+
+    /// Hand a flush to the worker; if it is gone, flush here.
+    fn queue_flush(&self, reply: ReplyEmpty, what: &'static str) {
+        let job = FlushJob { reply, what };
+        let job = match &self.flush_tx {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return,
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        answer(job, &flush_now(&self.shared));
     }
 
     fn stop_thread(flag: &AtomicBool, handle: Option<JoinHandle<()>>) {
         flag.store(true, Ordering::SeqCst);
+        DnsFs::join(handle);
+    }
+
+    fn join(handle: Option<JoinHandle<()>>) {
         if let Some(h) = handle {
             if h.join().is_err() {
                 error!("a background thread panicked");
@@ -348,19 +469,17 @@ impl DnsFs {
     /// Final flush with retries, then recovery file if needed, then release the lease.
     fn shutdown(&mut self) {
         DnsFs::stop_thread(&self.timer_stop, self.timer.take());
+        // Answers any queued fsync/close first.
+        drop(self.flush_tx.take());
+        DnsFs::join(self.flusher.take());
         // The lease thread keeps renewing while the final flush retries.
         let deadline = Instant::now() + FINAL_FLUSH_WINDOW;
         let mut failed = false;
-        loop {
-            let mut sh = self.lock();
-            if sh.backend.state != State::Writable {
-                break;
-            }
-            match flush_now(&mut sh) {
+        while self.shared.dns().backend.state == State::Writable {
+            match flush_now(&self.shared) {
                 Ok(()) => break,
                 Err(e) if e.retryable() && Instant::now() + FINAL_FLUSH_BACKOFF < deadline => {
                     warn!("final flush failed ({e}); retrying");
-                    drop(sh);
                     thread::sleep(FINAL_FLUSH_BACKOFF);
                 }
                 Err(e) => {
@@ -372,25 +491,27 @@ impl DnsFs {
             }
         }
         DnsFs::stop_thread(&self.lease_stop, self.lease.take());
-        let mut sh = self.lock();
-        if failed || (sh.backend.state == State::LeaseLost && sh.unsaved()) {
-            sh.save_recovery();
-            sh.exit_code = 1;
+        let mut d = self.shared.dns();
+        let mut f = self.shared.fs();
+        if failed || (d.backend.state == State::LeaseLost && f.unsaved()) {
+            d.save_recovery(&mut f);
+            d.exit_code = 1;
         }
-        if let Err(e) = sh.backend.close() {
+        if let Err(e) = d.backend.close() {
             warn!("releasing the write lease: {e}");
         }
-        sh.destroyed = true;
+        f.state = d.backend.state;
+        d.destroyed = true;
     }
 }
 
 impl Filesystem for DnsFs {
     fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), c_int> {
-        let writable = self.lock().backend.state == State::Writable;
+        let writable = self.fs().state == State::Writable;
         if writable {
             let (s, stop, every) = (self.shared.clone(), self.timer_stop.clone(), self.flush_interval);
             self.timer = Some(thread::spawn(move || flush_timer(s, stop, every)));
-            let every = (self.lock().backend.lease_ttl() / 3).max(Duration::from_secs(1));
+            let every = (self.shared.dns().backend.lease_ttl() / 3).max(Duration::from_secs(1));
             let (s, stop) = (self.shared.clone(), self.lease_stop.clone());
             self.lease = Some(thread::spawn(move || lease_keeper(s, stop, every)));
         }
@@ -403,21 +524,21 @@ impl Filesystem for DnsFs {
     }
 
     fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
-        match self.lock().tree.op_getattr(ino) {
+        match self.fs().tree.op_getattr(ino) {
             Ok(a) => reply.attr(&TTL, &a),
             Err(e) => reply.error(e),
         }
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        match self.lock().tree.op_lookup(parent, name) {
+        match self.fs().tree.op_lookup(parent, name) {
             Ok(a) => reply.entry(&TTL, &a, 0),
             Err(e) => reply.error(e),
         }
     }
 
     fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
-        match self.lock().tree.op_readdir(ino, offset) {
+        match self.fs().tree.op_readdir(ino, offset) {
             Ok(entries) => {
                 for (ino, next, kind, name) in entries {
                     if reply.add(ino, next, kind, &name) {
@@ -431,14 +552,14 @@ impl Filesystem for DnsFs {
     }
 
     fn open(&mut self, req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
-        let mut sh = self.lock();
+        let mut fs = self.fs();
         let wants_write = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
         if wants_write {
-            if let Err(e) = sh.check_writable() {
+            if let Err(e) = fs.check_writable() {
                 return reply.error(e);
             }
         }
-        match sh.tree.op_open(ino, flags, req.uid(), req.gid()) {
+        match fs.tree.op_open(ino, flags, req.uid(), req.gid()) {
             Ok(fh) => reply.opened(fh, 0),
             Err(e) => reply.error(e),
         }
@@ -448,14 +569,14 @@ impl Filesystem for DnsFs {
         if offset < 0 {
             return reply.error(EINVAL);
         }
-        match self.lock().tree.op_read(ino, offset as u64, size) {
+        match self.fs().tree.op_read(ino, offset as u64, size) {
             Ok(d) => reply.data(&d),
             Err(e) => reply.error(e),
         }
     }
 
     fn readlink(&mut self, _req: &Request, ino: u64, reply: ReplyData) {
-        match self.lock().tree.op_readlink(ino) {
+        match self.fs().tree.op_readlink(ino) {
             Ok(d) => reply.data(&d),
             Err(e) => reply.error(e),
         }
@@ -468,9 +589,9 @@ impl Filesystem for DnsFs {
         if offset < 0 {
             return reply.error(EINVAL);
         }
-        let r = self.mutate(|sh| {
-            let n = sh.tree.op_write(ino, offset as u64, data)?;
-            sh.written.insert(fh);
+        let r = self.mutate(|fs| {
+            let n = fs.tree.op_write(ino, offset as u64, data)?;
+            fs.written.insert(fh);
             Ok(n)
         });
         match r {
@@ -480,44 +601,24 @@ impl Filesystem for DnsFs {
     }
 
     fn flush(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
-        let mut sh = self.lock();
-        if !sh.written.remove(&fh) {
+        if !self.fs().written.remove(&fh) {
             return reply.ok();
         }
-        match flush_now(&mut sh) {
-            Ok(()) => reply.ok(),
-            Err(e) => {
-                warn!("flush on close failed: {e}");
-                reply.error(e.errno())
-            }
-        }
+        self.queue_flush(reply, "flush on close");
     }
 
     fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        let mut sh = self.lock();
-        sh.written.remove(&fh);
-        match flush_now(&mut sh) {
-            Ok(()) => reply.ok(),
-            Err(e) => {
-                warn!("fsync failed: {e}");
-                reply.error(e.errno())
-            }
-        }
+        self.fs().written.remove(&fh);
+        self.queue_flush(reply, "fsync");
     }
 
     fn fsyncdir(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        match flush_now(&mut self.lock()) {
-            Ok(()) => reply.ok(),
-            Err(e) => {
-                warn!("fsync on a directory failed: {e}");
-                reply.error(e.errno())
-            }
-        }
+        self.queue_flush(reply, "fsync on a directory");
     }
 
     fn release(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _flags: i32, _lock_owner: Option<u64>, _flush: bool, reply: ReplyEmpty) {
         // The kernel ignores release errors; `flush` already reported any.
-        self.lock().written.remove(&fh);
+        self.fs().written.remove(&fh);
         reply.ok();
     }
 
@@ -528,11 +629,11 @@ impl Filesystem for DnsFs {
             libc::O_RDWR => (true, true),
             _ => return reply.error(EINVAL),
         };
-        let r = self.mutate(|sh| {
-            let a = sh.tree.op_create(parent, name, mode, umask, req.uid(), req.gid())?;
-            let fh = sh.tree.new_file_handle(read, write);
+        let r = self.mutate(|fs| {
+            let a = fs.tree.op_create(parent, name, mode, umask, req.uid(), req.gid())?;
+            let fh = fs.tree.new_file_handle(read, write);
             // Closing the new file commits it, like closing after a write.
-            sh.written.insert(fh);
+            fs.written.insert(fh);
             Ok((a, fh))
         });
         match r {
@@ -542,35 +643,35 @@ impl Filesystem for DnsFs {
     }
 
     fn mkdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
-        match self.mutate(|sh| sh.tree.op_mkdir(parent, name, mode, umask, req.uid(), req.gid())) {
+        match self.mutate(|fs| fs.tree.op_mkdir(parent, name, mode, umask, req.uid(), req.gid())) {
             Ok(a) => reply.entry(&TTL, &a, 0),
             Err(e) => reply.error(e),
         }
     }
 
     fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        match self.mutate(|sh| sh.tree.op_rmdir(parent, name, req.uid(), req.gid())) {
+        match self.mutate(|fs| fs.tree.op_rmdir(parent, name, req.uid(), req.gid())) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
     fn unlink(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        match self.mutate(|sh| sh.tree.op_unlink(parent, name, req.uid(), req.gid())) {
+        match self.mutate(|fs| fs.tree.op_unlink(parent, name, req.uid(), req.gid())) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
     fn rename(&mut self, req: &Request, parent: u64, name: &OsStr, new_parent: u64, new_name: &OsStr, flags: u32, reply: ReplyEmpty) {
-        let r = self.mutate(|sh| {
+        let r = self.mutate(|fs| {
             if flags & !RENAME_NOREPLACE != 0 {
                 return Err(EINVAL); // RENAME_EXCHANGE / RENAME_WHITEOUT
             }
-            if flags & RENAME_NOREPLACE != 0 && sh.tree.find_child(new_parent, new_name).is_some() {
+            if flags & RENAME_NOREPLACE != 0 && fs.tree.find_child(new_parent, new_name).is_some() {
                 return Err(EEXIST);
             }
-            sh.tree.op_rename(parent, name, new_parent, new_name, req.uid(), req.gid())
+            fs.tree.op_rename(parent, name, new_parent, new_name, req.uid(), req.gid())
         });
         match r {
             Ok(()) => reply.ok(),
@@ -579,17 +680,17 @@ impl Filesystem for DnsFs {
     }
 
     fn symlink(&mut self, req: &Request, parent: u64, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
-        match self.mutate(|sh| sh.tree.op_symlink(parent, link_name, target, req.uid(), req.gid())) {
+        match self.mutate(|fs| fs.tree.op_symlink(parent, link_name, target, req.uid(), req.gid())) {
             Ok(a) => reply.entry(&TTL, &a, 0),
             Err(e) => reply.error(e),
         }
     }
 
     fn setattr(&mut self, req: &Request, ino: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr) {
-        let r = self.mutate(|sh| {
-            let a: FileAttr = sh.tree.op_setattr(ino, mode, uid, gid, size, atime, mtime, fh, req.uid(), req.gid())?;
+        let r = self.mutate(|fs| {
+            let a: FileAttr = fs.tree.op_setattr(ino, mode, uid, gid, size, atime, mtime, fh, req.uid(), req.gid())?;
             if let Some(fh) = fh {
-                sh.written.insert(fh);
+                fs.written.insert(fh);
             }
             Ok(a)
         });
@@ -600,18 +701,18 @@ impl Filesystem for DnsFs {
     }
 
     fn access(&mut self, req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
-        let sh = self.lock();
-        if mask & libc::W_OK != 0 && sh.check_writable().is_err() {
+        let fs = self.fs();
+        if mask & libc::W_OK != 0 && fs.check_writable().is_err() {
             return reply.error(EROFS);
         }
-        match sh.tree.op_access(ino, mask, req.uid(), req.gid()) {
+        match fs.tree.op_access(ino, mask, req.uid(), req.gid()) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
-        let s = self.lock().tree.statfs_values();
+        let s = self.fs().tree.statfs_values();
         reply.statfs(s.blocks, s.bfree, s.bavail, s.files, s.ffree, s.bsize, s.namelen, s.frsize);
     }
 }
@@ -728,9 +829,11 @@ pub fn run_mount(opts: MountOptions) -> i32 {
             return 1;
         }
     };
-    let zone = shared.backend.zone.clone();
-    let writable = shared.backend.state == State::Writable;
-    let shared = Arc::new(Mutex::new(shared));
+    let (zone, writable) = {
+        let d = shared.dns();
+        (d.backend.zone.clone(), d.backend.state == State::Writable)
+    };
+    let shared = Arc::new(shared);
 
     let mut options = vec![MountOption::FSName("dnsfs".to_string()), MountOption::Subtype("dnsfs".to_string())];
     options.push(if writable { MountOption::RW } else { MountOption::RO });
@@ -741,7 +844,7 @@ pub fn run_mount(opts: MountOptions) -> i32 {
     info!("mounting zone {zone} on {}{}", opts.mountpoint.display(), if writable { "" } else { " (read-only)" });
     let fs = DnsFs::new(shared.clone(), opts.flush_interval);
     if let Err(e) = fuser::mount2(fs, &opts.mountpoint, &options) {
-        let mut sh = lock(&shared);
+        let mut sh = shared.dns();
         if sh.destroyed {
             // The session ran and `destroy` already flushed and closed.
             error!("the FUSE session ended with an error: {e}");
@@ -759,7 +862,7 @@ pub fn run_mount(opts: MountOptions) -> i32 {
         return 1;
     }
     // Bind before returning: the guard must drop before `shared`.
-    let code = lock(&shared).exit_code;
+    let code = shared.dns().exit_code;
     code
 }
 
@@ -842,33 +945,79 @@ mod tests {
     fn flush_commits_and_survives_remount() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        assert!(!sh.unsaved());
-        flush_now(&mut sh).unwrap(); // nothing to do
-        let d = sh.tree.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).unwrap().ino;
-        write_file(&mut sh.tree, d, "f", b"hello");
-        sh.tree.op_symlink(1, OsStr::new("l"), Path::new("d/f"), 1000, 1000).unwrap();
-        assert!(sh.unsaved());
-        flush_now(&mut sh).unwrap();
-        assert!(!sh.unsaved());
+        let sh = mount(false, false, dir.path());
+        assert!(!sh.fs().unsaved());
+        flush_now(&sh).unwrap(); // nothing to do
+        let d = sh.fs().tree.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).unwrap().ino;
+        write_file(&mut sh.fs().tree, d, "f", b"hello");
+        sh.fs().tree.op_symlink(1, OsStr::new("l"), Path::new("d/f"), 1000, 1000).unwrap();
+        assert!(sh.fs().unsaved());
+        flush_now(&sh).unwrap();
+        assert!(!sh.fs().unsaved());
         let committed = root_in_zone().unwrap();
         // overwrite: the old file content becomes garbage and is collected
-        let f = sh.tree.find_child(d, OsStr::new("f")).unwrap();
-        sh.tree.op_truncate(f, 0).unwrap();
-        sh.tree.op_write(f, 0, b"bye").unwrap();
-        flush_now(&mut sh).unwrap();
+        let f = sh.fs().tree.find_child(d, OsStr::new("f")).unwrap();
+        sh.fs().tree.op_truncate(f, 0).unwrap();
+        sh.fs().tree.op_write(f, 0, b"bye").unwrap();
+        flush_now(&sh).unwrap();
         assert_eq!(root_in_zone().unwrap().generation, committed.generation + 1);
-        sh.backend.close().unwrap();
+        sh.dns().backend.close().unwrap();
 
         let ro = mount(true, false, dir.path());
-        assert_eq!(read_file(&ro.tree, &["d", "f"]).unwrap(), b"bye");
-        let l = ro.tree.find_child(1, OsStr::new("l")).unwrap();
-        assert_eq!(ro.tree.op_readlink(l).unwrap(), b"d/f");
+        assert_eq!(read_file(&ro.fs().tree, &["d", "f"]).unwrap(), b"bye");
+        let l = ro.fs().tree.find_child(1, OsStr::new("l")).unwrap();
+        assert_eq!(ro.fs().tree.op_readlink(l).unwrap(), b"d/f");
         // the zone holds exactly the reachable objects (GC ran)
         let names = client().axfr().unwrap();
         let objects = names.keys().filter(|n| !n.starts_with('_')).count();
-        let mut t = ro.tree;
-        assert_eq!(objects, t.snapshot(&HashSet::new()).unwrap().reachable.len());
+        assert_eq!(objects, ro.fs().tree.snapshot(&HashSet::new()).unwrap().reachable.len());
+    }
+
+    /// While a commit waits on a server that never answers, the tree lock is
+    /// free: reads and writes go on. Changes made during the stalled commit
+    /// stay unsaved and go out with the next flush.
+    #[test]
+    #[ignore]
+    fn tree_stays_usable_while_commit_stalls() {
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let sh = Arc::new(mount(false, false, dir.path()));
+        write_file(&mut sh.fs().tree, 1, "before", b"queued for commit");
+        // Accepts connections (the kernel completes the handshake) but never replies.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap().to_string();
+        let good = std::mem::replace(&mut sh.dns().backend.client, client_for(&addr));
+
+        let flusher = {
+            let sh = sh.clone();
+            thread::spawn(move || flush_now(&sh).map_err(|e| e.errno()))
+        };
+        let started = Instant::now();
+        while sh.dns.try_lock().is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(5), "flush did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(200)); // well inside the stalled commit
+
+        let t = Instant::now();
+        {
+            let mut f = sh.fs();
+            assert_eq!(read_file(&f.tree, &["before"]).unwrap(), b"queued for commit");
+            write_file(&mut f.tree, 1, "during", b"written while the commit stalls");
+            assert!(f.unsaved());
+        }
+        assert!(t.elapsed() < Duration::from_millis(500), "tree lock held across DNS I/O: {:?}", t.elapsed());
+        assert!(!flusher.is_finished(), "the commit should still be waiting on the silent server");
+
+        assert_eq!(flusher.join().unwrap(), Err(EIO));
+        assert!(sh.fs().unsaved());
+        sh.dns().backend.client = good;
+        flush_now(&sh).unwrap();
+        assert!(!sh.fs().unsaved());
+        sh.dns().backend.close().unwrap();
+        let ro = mount(true, false, dir.path());
+        assert_eq!(read_file(&ro.fs().tree, &["before"]).unwrap(), b"queued for commit");
+        assert_eq!(read_file(&ro.fs().tree, &["during"]).unwrap(), b"written while the commit stalls");
     }
 
     #[test]
@@ -876,21 +1025,21 @@ mod tests {
     fn failed_commit_stays_unsaved_and_retries() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        write_file(&mut sh.tree, 1, "f", b"data");
-        let good = std::mem::replace(&mut sh.backend.client, client_for("127.0.0.1:1"));
-        let e = flush_now(&mut sh).unwrap_err();
+        let sh = mount(false, false, dir.path());
+        write_file(&mut sh.fs().tree, 1, "f", b"data");
+        let good = std::mem::replace(&mut sh.dns().backend.client, client_for("127.0.0.1:1"));
+        let e = flush_now(&sh).unwrap_err();
         assert_eq!(e.errno(), EIO);
-        assert!(sh.unsaved(), "a failed commit must leave the tree unsaved");
-        assert!(sh.last_error.is_some());
-        assert!(sh.tree.op_getattr(1).is_ok());
-        sh.backend.client = good;
-        flush_now(&mut sh).unwrap();
-        assert!(!sh.unsaved());
-        assert!(sh.last_error.is_none());
-        sh.backend.close().unwrap();
+        assert!(sh.fs().unsaved(), "a failed commit must leave the tree unsaved");
+        assert!(sh.dns().last_error.is_some());
+        assert!(sh.fs().tree.op_getattr(1).is_ok());
+        sh.dns().backend.client = good;
+        flush_now(&sh).unwrap();
+        assert!(!sh.fs().unsaved());
+        assert!(sh.dns().last_error.is_none());
+        sh.dns().backend.close().unwrap();
         let ro = mount(true, false, dir.path());
-        assert_eq!(read_file(&ro.tree, &["f"]).unwrap(), b"data");
+        assert_eq!(read_file(&ro.fs().tree, &["f"]).unwrap(), b"data");
         assert!(recovery::pending(dir.path(), ZONE).is_none());
     }
 
@@ -901,27 +1050,27 @@ mod tests {
     fn too_large_dir_is_enospc() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
+        let sh = mount(false, false, dir.path());
         let name = |i: usize| format!("{i:05}{}", "n".repeat(250));
         let mut n = 0;
         let err = loop {
-            match sh.tree.op_create(1, OsStr::new(&name(n)), 0o644, 0, 1000, 1000) {
+            match sh.fs().tree.op_create(1, OsStr::new(&name(n)), 0o644, 0, 1000, 1000) {
                 Ok(_) => n += 1,
                 Err(e) => break e,
             }
             assert!(n < 5000);
         };
         assert_eq!(err, ENOSPC);
-        flush_now(&mut sh).unwrap();
-        sh.tree.op_unlink(1, OsStr::new(&name(0)), 1000, 1000).unwrap();
-        let sub = sh.tree.op_mkdir(1, OsStr::new("sub"), 0o755, 0, 1000, 1000).unwrap().ino;
-        write_file(&mut sh.tree, sub, "f", b"still committing");
-        flush_now(&mut sh).unwrap();
-        assert!(!sh.unsaved());
-        sh.backend.close().unwrap();
+        flush_now(&sh).unwrap();
+        sh.fs().tree.op_unlink(1, OsStr::new(&name(0)), 1000, 1000).unwrap();
+        let sub = sh.fs().tree.op_mkdir(1, OsStr::new("sub"), 0o755, 0, 1000, 1000).unwrap().ino;
+        write_file(&mut sh.fs().tree, sub, "f", b"still committing");
+        flush_now(&sh).unwrap();
+        assert!(!sh.fs().unsaved());
+        sh.dns().backend.close().unwrap();
         let ro = mount(true, false, dir.path());
-        assert_eq!(ro.tree.op_readdir(1, 0).unwrap().len(), 2 + n);
-        assert_eq!(read_file(&ro.tree, &["sub", "f"]).unwrap(), b"still committing");
+        assert_eq!(ro.fs().tree.op_readdir(1, 0).unwrap().len(), 2 + n);
+        assert_eq!(read_file(&ro.fs().tree, &["sub", "f"]).unwrap(), b"still committing");
     }
 
     /// A file can grow to MAX_FILE_BYTES (its object, the largest a file can
@@ -933,20 +1082,20 @@ mod tests {
         use crate::fs::MAX_FILE_BYTES;
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        let f = write_file(&mut sh.tree, 1, "big", b"start");
-        assert_eq!(sh.tree.op_write(f, MAX_FILE_BYTES - 3, b"end"), Ok(3));
-        assert_eq!(sh.tree.op_write(f, MAX_FILE_BYTES, b"x"), Err(EFBIG));
-        flush_now(&mut sh).unwrap();
-        write_file(&mut sh.tree, 1, "other", b"after the big one");
-        flush_now(&mut sh).unwrap();
-        assert!(!sh.unsaved());
-        sh.backend.close().unwrap();
+        let sh = mount(false, false, dir.path());
+        let f = write_file(&mut sh.fs().tree, 1, "big", b"start");
+        assert_eq!(sh.fs().tree.op_write(f, MAX_FILE_BYTES - 3, b"end"), Ok(3));
+        assert_eq!(sh.fs().tree.op_write(f, MAX_FILE_BYTES, b"x"), Err(EFBIG));
+        flush_now(&sh).unwrap();
+        write_file(&mut sh.fs().tree, 1, "other", b"after the big one");
+        flush_now(&sh).unwrap();
+        assert!(!sh.fs().unsaved());
+        sh.dns().backend.close().unwrap();
         let ro = mount(true, false, dir.path());
-        let big = read_file(&ro.tree, &["big"]).unwrap();
+        let big = read_file(&ro.fs().tree, &["big"]).unwrap();
         assert_eq!(big.len() as u64, MAX_FILE_BYTES);
         assert!(big.starts_with(b"start") && big.ends_with(b"end"));
-        assert_eq!(read_file(&ro.tree, &["other"]).unwrap(), b"after the big one");
+        assert_eq!(read_file(&ro.fs().tree, &["other"]).unwrap(), b"after the big one");
     }
 
     /// A read-only mount leaves a pending recovery file alone (it mounts the
@@ -956,18 +1105,18 @@ mod tests {
     fn read_only_mount_warns_about_pending_recovery_file() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut w = mount(false, false, dir.path());
-        write_file(&mut w.tree, 1, "committed", b"c");
-        flush_now(&mut w).unwrap();
-        write_file(&mut w.tree, 1, "unsaved", b"u");
+        let w = mount(false, false, dir.path());
+        write_file(&mut w.fs().tree, 1, "committed", b"c");
+        flush_now(&w).unwrap();
+        write_file(&mut w.fs().tree, 1, "unsaved", b"u");
         let path = w.save_recovery().unwrap();
-        w.backend.close().unwrap();
+        w.dns().backend.close().unwrap();
         assert!(pending_recovery_notice(dir.path(), "other.test.").is_none());
         let notice = pending_recovery_notice(dir.path(), ZONE).expect("notice");
         assert!(notice.contains(&path.display().to_string()), "{notice}");
         let ro = mount(true, false, dir.path());
-        assert!(read_file(&ro.tree, &["committed"]).is_some());
-        assert!(read_file(&ro.tree, &["unsaved"]).is_none());
+        assert!(read_file(&ro.fs().tree, &["committed"]).is_some());
+        assert!(read_file(&ro.fs().tree, &["unsaved"]).is_none());
         assert!(path.exists());
     }
 
@@ -980,7 +1129,7 @@ mod tests {
         use dnsfs_rs::store::{encode_object, encode_object_uncapped, Meta, Object, MAX_OBJECT_BYTES};
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
+        let sh = mount(false, false, dir.path());
         let meta = Meta { mode: 0o755, uid: 1000, gid: 1000, atime: (1, 0), mtime: (1, 0), ctime: (1, 0) };
         let empty = encode_object(&Object::File { v: 1, meta: meta.clone(), size: 0, chunks: vec![] }).unwrap();
         let entries = (0..2000).map(|i| (format!("{i:040}"), empty.id.hash.clone())).collect();
@@ -989,13 +1138,13 @@ mod tests {
         let store = BlobStore {
             blobs: [(empty.id.clone(), empty.bytes.clone()), (root.id.clone(), root.bytes.clone())].into_iter().collect(),
         };
-        sh.tree = TreeFilesystem::from_objects(&root.id.hash, &store).unwrap();
-        sh.tree.op_setattr(1, Some(0o700), None, None, None, None, None, None, 1000, 1000).unwrap();
-        assert_eq!(flush_now(&mut sh).unwrap_err().errno(), ENOSPC);
+        sh.fs().tree = TreeFilesystem::from_objects(&root.id.hash, &store).unwrap();
+        sh.fs().tree.op_setattr(1, Some(0o700), None, None, None, None, None, None, 1000, 1000).unwrap();
+        assert_eq!(flush_now(&sh).unwrap_err().errno(), ENOSPC);
         let path = sh.save_recovery().expect("recovery file written");
-        assert_eq!(sh.exit_code, 1);
-        let base = sh.backend.committed.clone();
-        sh.backend.close().unwrap();
+        assert_eq!(sh.dns().exit_code, 1);
+        let base = sh.dns().backend.committed.clone();
+        sh.dns().backend.close().unwrap();
 
         let f = recovery::read(&path).unwrap();
         let out = dir.path().join("out");
@@ -1017,26 +1166,25 @@ mod tests {
     fn lease_loss_on_commit_writes_recovery_and_remount_applies_it() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        write_file(&mut sh.tree, 1, "keep", b"precious");
+        let sh = mount(false, false, dir.path());
+        write_file(&mut sh.fs().tree, 1, "keep", b"precious");
         steal_lock();
-        let e = flush_now(&mut sh).unwrap_err();
+        let e = flush_now(&sh).unwrap_err();
         assert_eq!(e.errno(), EROFS);
-        assert_eq!(sh.backend.state, State::LeaseLost);
-        assert_eq!(sh.check_writable(), Err(EROFS));
-        let path = sh.recovery_written.clone().expect("recovery file written");
+        assert_eq!(sh.dns().backend.state, State::LeaseLost);
+        assert_eq!(sh.fs().check_writable(), Err(EROFS));
+        let path = sh.dns().recovery_written.clone().expect("recovery file written");
         assert!(path.starts_with(dir.path()));
-        assert_eq!(sh.exit_code, 1);
+        assert_eq!(sh.dns().exit_code, 1);
         // only once
-        assert_eq!(flush_now(&mut sh).unwrap_err().errno(), EROFS);
+        assert_eq!(flush_now(&sh).unwrap_err().errno(), EROFS);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
         release_foreign_lock();
         let sh2 = mount(false, false, dir.path());
-        assert_eq!(read_file(&sh2.tree, &["keep"]).unwrap(), b"precious");
+        assert_eq!(read_file(&sh2.fs().tree, &["keep"]).unwrap(), b"precious");
         assert!(recovery::pending(dir.path(), ZONE).is_none());
-        let mut sh2 = sh2;
-        sh2.backend.close().unwrap();
+        sh2.dns().backend.close().unwrap();
     }
 
     /// A recovery file that cannot be applied (here: an object is missing,
@@ -1047,9 +1195,9 @@ mod tests {
     fn failing_recovery_apply_refuses_mount_and_keeps_file() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        let base = sh.backend.committed.clone();
-        sh.backend.close().unwrap();
+        let sh = mount(false, false, dir.path());
+        let base = sh.dns().backend.committed.clone();
+        sh.dns().backend.close().unwrap();
         // a tree whose file object is left out of the recovery file
         let mut t = TreeFilesystem::from_objects(&base.as_ref().unwrap().root, &BlobStore {
             blobs: client().axfr().unwrap().into_iter()
@@ -1078,16 +1226,16 @@ mod tests {
     fn lease_tick_detects_loss_and_saves() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        assert!(lease_tick(&mut sh), "renewal of our own lease succeeds");
+        let sh = mount(false, false, dir.path());
+        assert!(lease_tick(&sh), "renewal of our own lease succeeds");
         assert!(recovery::pending(dir.path(), ZONE).is_none());
-        write_file(&mut sh.tree, 1, "x", b"unsaved");
+        write_file(&mut sh.fs().tree, 1, "x", b"unsaved");
         steal_lock();
-        assert!(!lease_tick(&mut sh));
-        assert_eq!(sh.backend.state, State::LeaseLost);
+        assert!(!lease_tick(&sh));
+        assert_eq!(sh.dns().backend.state, State::LeaseLost);
         let p = recovery::pending(dir.path(), ZONE).expect("recovery file");
-        assert_eq!(sh.recovery_written.as_deref(), Some(p.as_path()));
-        assert!(!lease_tick(&mut sh));
+        assert_eq!(sh.dns().recovery_written.as_deref(), Some(p.as_path()));
+        assert!(!lease_tick(&sh));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         release_foreign_lock();
     }
@@ -1097,19 +1245,19 @@ mod tests {
     fn lease_tick_expiry_without_renewal_turns_read_only() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        write_file(&mut sh.tree, 1, "x", b"unsaved");
-        let good = std::mem::replace(&mut sh.backend.client, client_for("127.0.0.1:1"));
-        assert!(lease_tick(&mut sh), "a failed renewal before expiry keeps going");
-        assert_eq!(sh.backend.state, State::Writable);
-        let held = sh.backend.lease.clone();
-        sh.backend.lease.as_mut().unwrap().expires = unix_now() - 1;
-        assert!(!lease_tick(&mut sh));
-        assert_eq!(sh.backend.state, State::LeaseLost);
+        let sh = mount(false, false, dir.path());
+        write_file(&mut sh.fs().tree, 1, "x", b"unsaved");
+        let good = std::mem::replace(&mut sh.dns().backend.client, client_for("127.0.0.1:1"));
+        assert!(lease_tick(&sh), "a failed renewal before expiry keeps going");
+        assert_eq!(sh.dns().backend.state, State::Writable);
+        let held = sh.dns().backend.lease.clone();
+        sh.dns().backend.lease.as_mut().unwrap().expires = unix_now() - 1;
+        assert!(!lease_tick(&sh));
+        assert_eq!(sh.dns().backend.state, State::LeaseLost);
         assert!(recovery::pending(dir.path(), ZONE).is_some());
-        sh.backend.client = good;
-        sh.backend.lease = held; // so close() releases the real lock
-        sh.backend.close().unwrap();
+        sh.dns().backend.client = good;
+        sh.dns().backend.lease = held; // so close() releases the real lock
+        sh.dns().backend.close().unwrap();
     }
 
     #[test]
@@ -1117,19 +1265,20 @@ mod tests {
     fn shutdown_flushes_and_releases_lease() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        write_file(&mut sh.tree, 1, "f", b"on unmount");
-        let shared = Arc::new(Mutex::new(sh));
+        let sh = mount(false, false, dir.path());
+        write_file(&mut sh.fs().tree, 1, "f", b"on unmount");
+        let shared = Arc::new(sh);
         let mut fs = DnsFs::new(shared.clone(), Duration::from_secs(5));
         fs.shutdown();
-        let sh = lock(&shared);
-        assert!(sh.destroyed);
-        assert_eq!(sh.exit_code, 0);
-        assert!(!sh.unsaved());
-        assert!(sh.backend.lease.is_none());
+        assert!(!shared.fs().unsaved());
+        let d = shared.dns();
+        assert!(d.destroyed);
+        assert_eq!(d.exit_code, 0);
+        assert!(d.backend.lease.is_none());
+        drop(d);
         assert!(client().get_txt("_lock").unwrap().is_none(), "lease released");
         let ro = mount(true, false, dir.path());
-        assert_eq!(read_file(&ro.tree, &["f"]).unwrap(), b"on unmount");
+        assert_eq!(read_file(&ro.fs().tree, &["f"]).unwrap(), b"on unmount");
     }
 
     #[test]
@@ -1137,16 +1286,14 @@ mod tests {
     fn shutdown_after_lease_loss_writes_recovery_and_exit_1() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut sh = mount(false, false, dir.path());
-        write_file(&mut sh.tree, 1, "f", b"lost");
-        sh.backend.state = State::LeaseLost;
-        let shared = Arc::new(Mutex::new(sh));
+        let sh = mount(false, false, dir.path());
+        write_file(&mut sh.fs().tree, 1, "f", b"lost");
+        sh.dns().backend.state = State::LeaseLost;
+        let shared = Arc::new(sh);
         let mut fs = DnsFs::new(shared.clone(), Duration::from_secs(5));
         fs.shutdown();
-        let sh = lock(&shared);
-        assert_eq!(sh.exit_code, 1);
+        assert_eq!(shared.dns().exit_code, 1);
         assert!(recovery::pending(dir.path(), ZONE).is_some());
-        drop(sh);
         reset_zone();
     }
 
@@ -1155,12 +1302,12 @@ mod tests {
     fn read_only_mount_shutdown_just_closes() {
         reset_zone();
         let dir = tempfile::tempdir().unwrap();
-        let mut w = mount(false, false, dir.path());
-        w.backend.close().unwrap();
+        let w = mount(false, false, dir.path());
+        w.dns().backend.close().unwrap();
         let ro = mount(true, false, dir.path());
-        assert_eq!(ro.check_writable(), Err(EROFS));
-        let shared = Arc::new(Mutex::new(ro));
+        assert_eq!(ro.fs().check_writable(), Err(EROFS));
+        let shared = Arc::new(ro);
         DnsFs::new(shared.clone(), Duration::from_secs(5)).shutdown();
-        assert_eq!(lock(&shared).exit_code, 0);
+        assert_eq!(shared.dns().exit_code, 0);
     }
 }

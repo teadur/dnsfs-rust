@@ -456,6 +456,46 @@ fn server_down_at_unmount_writes_recovery_then_applied() {
     assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
 }
 
+/// An fsync stuck on an unreachable server does not stall the rest of the
+/// mount: lookups, reads, writes and directory listings still answer.
+#[test]
+#[ignore]
+fn mount_stays_responsive_while_fsync_waits_on_dns() {
+    let s = Scratch::new();
+    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--flush-interval", "60s"]));
+    fs::write(m.p("old.txt"), b"committed").unwrap();
+
+    let paused = Paused::new();
+    let path = m.p("synced.txt");
+    let syncer = std::thread::spawn(move || {
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(b"fsync while the server is down").unwrap();
+        f.sync_all()
+    });
+    sleep(Duration::from_millis(1500)); // the fsync is waiting on DNS; kernel caches expired
+    assert!(!syncer.is_finished(), "fsync should be waiting on the paused server");
+
+    let t = Instant::now();
+    assert_eq!(fs::read(m.p("old.txt")).unwrap(), b"committed");
+    // Kept open: closing it would (by design) wait for its own flush.
+    let mut meanwhile = fs::File::create(m.p("meanwhile.txt")).unwrap();
+    meanwhile.write_all(b"written meanwhile").unwrap();
+    let names: Vec<_> = fs::read_dir(m.p("")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(names.iter().any(|n| n == "old.txt"), "{names:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "mount stalled behind the fsync: {:?}", t.elapsed());
+
+    drop(paused);
+    let r = syncer.join().unwrap();
+    assert!(r.is_ok() || r.as_ref().unwrap_err().raw_os_error() == Some(libc::EIO), "{r:?}");
+    drop(meanwhile);
+    assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
+
+    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--read-only"]));
+    assert_eq!(fs::read(m.p("synced.txt")).unwrap(), b"fsync while the server is down");
+    assert_eq!(fs::read(m.p("meanwhile.txt")).unwrap(), b"written meanwhile");
+    assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
+}
+
 #[test]
 #[ignore]
 fn recovery_conflict_and_extract() {

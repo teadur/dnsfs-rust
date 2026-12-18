@@ -228,7 +228,10 @@ out of scope unless a test exposes a bug.
   from objects, compute dirty objects, reachability for GC.
 - `src/recovery.rs` — write/read/apply recovery files; `recover` subcommand.
 - `src/main.rs` — FUSE ops; mark dirty in mutations; flush hooks; CLI (`clap`).
-- `TreeFilesystem` behind `Arc<Mutex<…>>` so the flush and lease threads can reach it.
+- Two locks: the tree (taken by FUSE requests) and the backend (held for every DNS
+  call). A flush snapshots under both, then talks to DNS holding only the backend
+  lock, so a slow or unreachable server never blocks reads and writes. `fsync` and
+  close-flushes are answered from a flush worker thread, not the FUSE thread.
 - Drop the unused `fuse` 0.3 dependency.
 
 DNS library: `hickory-dns` (client/proto with TSIG support) — the builder verifies its
