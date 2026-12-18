@@ -299,12 +299,15 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.contains('\0')
 }
 
-fn to_time((secs, nanos): (i64, u32)) -> SystemTime {
-    if secs >= 0 {
-        UNIX_EPOCH + Duration::new(secs as u64, nanos)
+/// A time SystemTime cannot hold is a decode error.
+fn to_time((secs, nanos): (i64, u32)) -> Result<SystemTime, StoreError> {
+    let t = if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
     } else {
-        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + Duration::from_nanos(nanos as u64)
-    }
+        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    };
+    t.and_then(|t| t.checked_add(Duration::from_nanos(u64::from(nanos))))
+        .ok_or_else(|| StoreError::Decode(format!("time {secs} s + {nanos} ns is out of range")))
 }
 
 struct Extractor<'a> {
@@ -351,7 +354,7 @@ impl Extractor<'_> {
                 if written != size {
                     return Err(StoreError::Decode(format!("file {hash}: size {size} but chunks hold {written}")).into());
                 }
-                file.set_modified(to_time(meta.mtime))?;
+                file.set_modified(to_time(meta.mtime)?)?;
                 file.set_permissions(fs::Permissions::from_mode(u32::from(meta.mode) & 0o777))?;
             }
             Object::Symlink { target, .. } => std::os::unix::fs::symlink(target, path)?,
@@ -390,6 +393,31 @@ mod tests {
             base_root: Some(RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 7 }),
             new_root: b.id.hash.clone(),
             blobs: vec![(b.id.clone(), String::from_utf8(b.bytes).unwrap())],
+        }
+    }
+
+    /// A file time that SystemTime cannot hold makes extract fail cleanly.
+    #[test]
+    fn extract_with_out_of_range_time_errors() {
+        use crate::store::{encode_object, Meta};
+        let key = crate::dns::parse_key_file(
+            "key \"k\" { algorithm hmac-sha256; secret \"R6P+omujFIP3+/8rPV9e/IcINNXiJPp2DCj2bNelLUk=\"; };",
+        )
+        .unwrap();
+        // Never contacted: every object is in the file.
+        let client = DnsClient::new("127.0.0.1:9", "fs.test.", key).unwrap();
+        for t in [(i64::MAX, 2_000_000_000), (i64::MAX, u32::MAX)] {
+            let meta = Meta { mode: 0o644, uid: 1, gid: 1, atime: (0, 0), mtime: t, ctime: (0, 0) };
+            let file = encode_object(&Object::File { v: 1, meta: meta.clone(), size: 0, chunks: vec![] }).unwrap();
+            let entries = [("f".to_string(), file.id.hash.clone())].into_iter().collect();
+            let root = encode_object(&Object::Dir { v: 1, meta: Meta { mode: 0o755, ..meta }, entries }).unwrap();
+            let f = RecoveryFile::new("fs.test.", None, root.id.hash.clone(), &[file, root]).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            match extract(&f, &client, &tmp.path().join("out")) {
+                Err(MountError::Store(StoreError::Decode(m))) => assert!(m.contains("time"), "{m}"),
+                Err(e) => panic!("{t:?}: unexpected error {e}"),
+                Ok(()) => panic!("{t:?}: extract succeeded"),
+            }
         }
     }
 

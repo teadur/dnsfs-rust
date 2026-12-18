@@ -96,16 +96,16 @@ impl TreeFilesystem {
                     return Err(StoreError::Decode(format!("file {hash}: size {size} but chunks hold {}", data.len())));
                 }
                 self.chunk_cache.insert(ino, chunks);
-                let attrs = self.attrs_from_meta(ino, FileType::RegularFile, &meta, size, 1);
+                let attrs = self.attrs_from_meta(ino, FileType::RegularFile, &meta, size, 1)?;
                 Inode::FileInode(FileInode { inode_num: ino, attrs, path, data, num_links: 1, name, parent })
             }
             Object::Symlink { meta, target, .. } => {
-                let attrs = self.attrs_from_meta(ino, FileType::Symlink, &meta, target.len() as u64, 1);
+                let attrs = self.attrs_from_meta(ino, FileType::Symlink, &meta, target.len() as u64, 1)?;
                 Inode::LinkInode(LinkInode { inode_num: ino, attrs, path, name, parent, num_links: 1, target_path: target })
             }
             Object::Dir { meta, entries, .. } => {
                 // Insert the dir first so children can refer to it, then fill in contents.
-                let attrs = self.attrs_from_meta(ino, FileType::Directory, &meta, 0, 2);
+                let attrs = self.attrs_from_meta(ino, FileType::Directory, &meta, 0, 2)?;
                 self.set_inode(ino, Inode::DirectoryInode(DirectoryInode {
                     inode_num: ino, attrs, path: path.clone(), contents: Vec::new(), num_links: 2, parent, name,
                 }));
@@ -134,14 +134,14 @@ impl TreeFilesystem {
         Ok(ino)
     }
 
-    fn attrs_from_meta(&self, ino: u64, kind: FileType, meta: &Meta, size: u64, nlink: u32) -> FileAttr {
-        let ctime = time_from_pair(meta.ctime);
-        FileAttr {
+    fn attrs_from_meta(&self, ino: u64, kind: FileType, meta: &Meta, size: u64, nlink: u32) -> Result<FileAttr, StoreError> {
+        let ctime = time_from_pair(meta.ctime)?;
+        Ok(FileAttr {
             ino,
             size,
             blocks: blocks_for(size, self.block_size),
-            atime: time_from_pair(meta.atime),
-            mtime: time_from_pair(meta.mtime),
+            atime: time_from_pair(meta.atime)?,
+            mtime: time_from_pair(meta.mtime)?,
             ctime,
             crtime: ctime,
             kind,
@@ -152,7 +152,7 @@ impl TreeFilesystem {
             rdev: 0,
             flags: 0,
             blksize: BLKSIZE,
-        }
+        })
     }
 
     /// Serialise the tree. Only inodes without a cached hash are re-encoded;
@@ -944,27 +944,34 @@ fn meta_from_attrs(a: &FileAttr) -> Meta {
 }
 
 /// SystemTime → (seconds since epoch, nanoseconds in [0, 1e9)), floor semantics.
+/// Saturates at the ends of the i64 range instead of overflowing.
 fn time_to_pair(t: SystemTime) -> (i64, u32) {
+    let sat = |s: i128| i64::try_from(s).unwrap_or(if s < 0 { i64::MIN } else { i64::MAX });
     match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Ok(d) => (sat(i128::from(d.as_secs())), d.subsec_nanos()),
         Err(e) => {
             let d = e.duration();
+            let s = -i128::from(d.as_secs());
             if d.subsec_nanos() == 0 {
-                (-(d.as_secs() as i64), 0)
+                (sat(s), 0)
             } else {
-                (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+                (sat(s - 1), 1_000_000_000 - d.subsec_nanos())
             }
         }
     }
 }
 
-fn time_from_pair((secs, nanos): (i64, u32)) -> SystemTime {
+/// (seconds, nanoseconds) → SystemTime; nanoseconds are clamped below 1e9.
+/// A time SystemTime cannot hold is a decode error.
+fn time_from_pair((secs, nanos): (i64, u32)) -> Result<SystemTime, StoreError> {
     let nanos = Duration::from_nanos(nanos.min(999_999_999) as u64);
-    if secs >= 0 {
-        UNIX_EPOCH + Duration::from_secs(secs as u64) + nanos
+    let t = if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
     } else {
-        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + nanos
-    }
+        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    };
+    t.and_then(|t| t.checked_add(nanos))
+        .ok_or_else(|| StoreError::Decode(format!("time {secs}.{:09} is out of range", nanos.as_nanos())))
 }
 
 #[cfg(test)]
@@ -1164,6 +1171,31 @@ mod tests {
         store.blobs.extend(store_of(&second).blobs);
         let loaded = TreeFilesystem::from_objects(&second.root, &store).unwrap();
         assert_eq!(dump(&loaded), dump(&fs));
+    }
+
+    /// Timestamps that SystemTime cannot hold are a decode error, not a panic.
+    #[test]
+    fn out_of_range_times_fail_load_cleanly() {
+        use dnsfs_rs::store::encode_object;
+        for t in [(i64::MIN, 0), (i64::MIN + 1, 999_999_999), (i64::MAX, 999_999_999)] {
+            let meta = Meta { mode: 0o644, uid: 1, gid: 1, atime: (0, 0), mtime: t, ctime: (0, 0) };
+            let file = encode_object(&Object::File { v: 1, meta: meta.clone(), size: 0, chunks: vec![] }).unwrap();
+            let dmeta = Meta { mode: 0o755, ..meta };
+            let entries = BTreeMap::from([("f".to_string(), file.id.hash.clone())]);
+            let root = encode_object(&Object::Dir { v: 1, meta: dmeta, entries }).unwrap();
+            let store = BlobStore { blobs: [file, root.clone()].into_iter().map(|b| (b.id, b.bytes)).collect() };
+            match TreeFilesystem::from_objects(&root.id.hash, &store) {
+                Err(StoreError::Decode(m)) => assert!(m.contains("time"), "{m}"),
+                // representable after all: it must round-trip
+                Ok(mut fs) => {
+                    let f = fs.find_child(1, OsStr::new("f")).unwrap();
+                    assert_eq!(time_to_pair(fs.get_inode(f).unwrap().attrs().mtime), t);
+                    fs.mark_dirty(f);
+                    fs.snapshot(&HashSet::new()).unwrap();
+                }
+                Err(e) => panic!("{t:?}: {e}"),
+            }
+        }
     }
 
     #[test]
