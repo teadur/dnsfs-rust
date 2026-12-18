@@ -135,6 +135,10 @@ files, so you can merge by hand. It writes nothing to DNS.
   wait for the save to succeed or time out (tens of seconds). Other operations
   on the mount keep working meanwhile; the unsaved changes go out with the
   next successful save.
+- If the server stalls (rather than being down) and later applies a lease
+  renewal or save whose reply the mount had already given up on, the mount
+  can wrongly conclude its lease was taken: it turns read-only and writes the
+  unsaved changes to a recovery file, which the next mount applies.
 - A signal (Ctrl-C) during startup, before the mount is up, leaves the lease
   held until it expires; the next writable mount is refused until then (or use
   `--force`).

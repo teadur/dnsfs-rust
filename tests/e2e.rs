@@ -15,7 +15,8 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -175,6 +176,60 @@ impl Paused {
 impl Drop for Paused {
     fn drop(&mut self) {
         let _ = Command::new(TEST_DNS).arg("unpause").status();
+    }
+}
+
+/// Pauses and unpauses BIND through a helper shell. Start it before the test
+/// opens files on the mount: a process spawned while the test holds open
+/// files gets copies of them, its `exec` closes those copies, and every
+/// close sends FUSE FLUSH (committing them, or waiting on a paused server).
+struct DnsSwitch {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    paused: bool,
+}
+
+impl DnsSwitch {
+    fn new() -> DnsSwitch {
+        let mut child = Command::new("sh")
+            .args(["-c", r#"while read c; do "$0" "$c" >/dev/null 2>&1 && echo ok || echo fail; done"#, TEST_DNS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the pause helper");
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        DnsSwitch { child, stdin, stdout, paused: false }
+    }
+
+    fn run(&mut self, cmd: &str) -> bool {
+        let Some(stdin) = self.stdin.as_mut() else { return false };
+        if writeln!(stdin, "{cmd}").is_err() {
+            return false;
+        }
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).is_ok() && line.trim() == "ok"
+    }
+
+    fn pause(&mut self) {
+        assert!(self.run("pause"), "pause BIND");
+        self.paused = true;
+    }
+
+    fn unpause(&mut self) {
+        assert!(self.run("unpause"), "unpause BIND");
+        self.paused = false;
+    }
+}
+
+impl Drop for DnsSwitch {
+    fn drop(&mut self) {
+        if self.paused {
+            self.run("unpause");
+        }
+        drop(self.stdin.take());
+        let _ = self.child.wait();
     }
 }
 
@@ -457,56 +512,98 @@ fn server_down_at_unmount_writes_recovery_then_applied() {
 }
 
 /// An fsync stuck on an unreachable server does not stall the rest of the
-/// mount: lookups, reads, writes and directory listings still answer.
+/// mount: lookups, reads, writes and directory listings still answer. Once
+/// that fsync fails, closing the file fails too, for each descriptor.
 #[test]
 #[ignore]
 fn mount_stays_responsive_while_fsync_waits_on_dns() {
     let s = Scratch::new();
-    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--flush-interval", "60s"]));
+    // A lease long enough that no renewal is due while BIND is paused: a
+    // renewal that times out here would still be applied once BIND resumes,
+    // and the mount does not yet recognise that late-applied value as its
+    // own lease (it would turn read-only).
+    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--flush-interval", "60s", "--lease", "300s"]));
     fs::write(m.p("old.txt"), b"committed").unwrap();
+    // Declared before the switch so that, if an assertion fails, BIND is
+    // unpaused before these files are closed.
+    let mut meanwhile = None;
+    let mut dup_slot: Option<fs::File>;
+    let mut dns = DnsSwitch::new();
 
-    let paused = Paused::new();
-    let path = m.p("synced.txt");
-    let mut f = fs::File::create(&path).unwrap();
+    let mut f = fs::File::create(m.p("synced.txt")).unwrap();
+    // A second descriptor for the same open file (same FUSE file handle).
+    dup_slot = Some(f.try_clone().unwrap());
+    dns.pause();
     f.write_all(b"fsync while the server is down").unwrap();
-    // A second descriptor for the same open file (same FUSE file handle),
-    // closed after the fsync has failed. The syncer hands `f` back so that
-    // the two closes happen in a known order.
-    let dup = f.try_clone().unwrap();
+    // The syncer hands `f` back so the two closes happen in a known order.
     let syncer = std::thread::spawn(move || {
         let r = f.sync_all();
         (r, f)
     });
     sleep(Duration::from_millis(1500)); // the fsync is waiting on DNS; kernel caches expired
-    assert!(!syncer.is_finished(), "fsync should be waiting on the paused server");
+    if syncer.is_finished() {
+        let (r, _f) = syncer.join().unwrap();
+        panic!("fsync should be waiting on the paused server, but returned {r:?}");
+    }
 
     let t = Instant::now();
     assert_eq!(fs::read(m.p("old.txt")).unwrap(), b"committed");
     // Kept open: closing it would (by design) wait for its own flush.
-    let mut meanwhile = fs::File::create(m.p("meanwhile.txt")).unwrap();
-    meanwhile.write_all(b"written meanwhile").unwrap();
+    let file = meanwhile.insert(fs::File::create(m.p("meanwhile.txt")).unwrap());
+    file.write_all(b"written meanwhile").unwrap();
     let names: Vec<_> = fs::read_dir(m.p("")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert!(names.iter().any(|n| n == "old.txt"), "{names:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "mount stalled behind the fsync: {:?}", t.elapsed());
 
     // Still paused: the fsync times out with EIO, and closing the file after
     // that failed fsync must not report success for the uncommitted data.
-    let close = |f: fs::File| {
-        let rc = unsafe { libc::close(std::os::fd::IntoRawFd::into_raw_fd(f)) };
-        (rc, if rc == 0 { None } else { std::io::Error::last_os_error().raw_os_error() })
-    };
     let (r, f) = syncer.join().unwrap();
     assert_eq!(r.as_ref().map_err(|e| e.raw_os_error()), Err(Some(libc::EIO)), "{r:?}");
-    assert_eq!(close(f), (-1, Some(libc::EIO)), "close after a failed fsync must fail too");
+    assert_eq!(close_fd(f), (-1, Some(libc::EIO)), "close after a failed fsync must fail too");
     // ...and so must a close of another descriptor after that failed close.
-    assert_eq!(close(dup), (-1, Some(libc::EIO)), "a failed close must not clear the next one");
-    drop(paused);
+    assert_eq!(close_fd(dup_slot.take().unwrap()), (-1, Some(libc::EIO)), "a failed close must not clear the next one");
+    dns.unpause();
     drop(meanwhile);
     assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
 
     let mut m = Mount::start(&s, mount_args("mnt", "state", &["--read-only"]));
     assert_eq!(fs::read(m.p("synced.txt")).unwrap(), b"fsync while the server is down");
     assert_eq!(fs::read(m.p("meanwhile.txt")).unwrap(), b"written meanwhile");
+    assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
+}
+
+/// `close` through libc, so its error is not lost: (return code, errno).
+fn close_fd(f: fs::File) -> (i32, Option<i32>) {
+    let rc = unsafe { libc::close(std::os::fd::IntoRawFd::into_raw_fd(f)) };
+    (rc, if rc == 0 { None } else { std::io::Error::last_os_error().raw_os_error() })
+}
+
+/// Closing a file whose data an fsync already committed returns at once,
+/// even while other files have unsaved changes and the server is down.
+#[test]
+#[ignore]
+fn close_after_fsync_does_not_wait_for_other_files() {
+    let s = Scratch::new();
+    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--flush-interval", "60s"]));
+    let mut other = None;
+    let mut dns = DnsSwitch::new();
+    let mut synced = fs::File::create(m.p("synced.txt")).unwrap();
+    synced.write_all(b"committed by fsync").unwrap();
+    synced.sync_all().unwrap();
+    let file = other.insert(fs::File::create(m.p("other.txt")).unwrap());
+
+    dns.pause();
+    file.write_all(b"unsaved while the server is down").unwrap();
+    let t = Instant::now();
+    assert_eq!(close_fd(synced), (0, None));
+    assert!(t.elapsed() < Duration::from_secs(2), "close waited on other files' commit: {:?}", t.elapsed());
+    dns.unpause();
+    drop(other); // flushed now that the server is back
+    assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
+
+    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--read-only"]));
+    assert_eq!(fs::read(m.p("synced.txt")).unwrap(), b"committed by fsync");
+    assert_eq!(fs::read(m.p("other.txt")).unwrap(), b"unsaved while the server is down");
     assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
 }
 
