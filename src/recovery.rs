@@ -29,7 +29,9 @@ pub struct RecoveryFile {
     /// The `_root` value the changes were built on (`None`: no commit yet).
     pub base_root: Option<RootValue>,
     pub new_root: Hash,
-    /// Objects reachable from `new_root` not known to be in the zone,
+    /// Objects reachable from `new_root` that may be missing from the zone:
+    /// never uploaded, or uploaded but not yet committed (another writer's
+    /// GC may delete those). Build with `Backend::recovery_file`.
     /// as stored bytes (always ASCII: base64 or JSON).
     pub blobs: Vec<(BlobId, String)>,
 }
@@ -93,18 +95,55 @@ fn base_name(zone: &str) -> String {
     format!("{}.recovery", zone.trim_end_matches('.').to_ascii_lowercase().replace('/', "_"))
 }
 
-/// Hard-link `src` to the first free name produced by `name(n)`, n = 0, 1, ...
-/// `link` fails instead of replacing an existing file, so this never overwrites.
-fn link_unique(src: &Path, dir: &Path, name: impl Fn(u32) -> String) -> io::Result<PathBuf> {
+/// True if `link(2)` failed because the filesystem cannot hard-link here.
+fn link_unsupported(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::EXDEV | libc::EMLINK))
+        || (libc::ENOTSUP != libc::EOPNOTSUPP && e.raw_os_error() == Some(libc::ENOTSUP))
+}
+
+/// Place `src` (whose content is `bytes`) at the first free name produced by
+/// `name(n)`, n = 0, 1, ..., never overwriting: `link` fails on an existing
+/// target. Where the filesystem has no hard links, the final name is created
+/// with `create_new` (mode 0600), written and fsynced instead.
+fn place_unique(
+    src: &Path,
+    bytes: &[u8],
+    dir: &Path,
+    name: impl Fn(u32) -> String,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let mut use_link = true;
     for n in 0..10_000 {
         let to = dir.join(name(n));
-        match fs::hard_link(src, &to) {
-            Ok(()) => return Ok(to),
+        if use_link {
+            match link(src, &to) {
+                Ok(()) => return Ok(to),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if link_unsupported(&e) => {
+                    warn!("hard link to {} failed ({e}); writing it directly", to.display());
+                    use_link = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&to) {
+            Ok(mut file) => {
+                let r = file.write_all(bytes).and_then(|()| file.sync_all());
+                if let Err(e) = r {
+                    let _ = fs::remove_file(&to);
+                    return Err(e);
+                }
+                return Ok(to);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free recovery file name"))
+}
+
+fn hard_link(src: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(src, to)
 }
 
 /// `<base>` for n = 0, else `<base><sep><ts>` / `<base><sep><ts>-<n>`: the
@@ -129,7 +168,7 @@ pub fn write(dir: &Path, f: &RecoveryFile) -> io::Result<PathBuf> {
         file.write_all(&json)?;
         file.sync_all()?;
         let ts = unix_now();
-        let to = link_unique(&tmp, dir, |n| candidate(&base, ".", ts, true, n))?;
+        let to = place_unique(&tmp, &json, dir, |n| candidate(&base, ".", ts, true, n), hard_link)?;
         if let Ok(d) = File::open(dir) {
             let _ = d.sync_all();
         }
@@ -201,7 +240,8 @@ pub fn apply(b: &mut Backend, path: &Path) -> Result<Applied, CommitError> {
         State::LeaseLost => return Err(CommitError::LeaseLost),
         _ => return Err(CommitError::ReadOnly),
     }
-    let f = read(path)?;
+    let raw = fs::read(path)?;
+    let f: RecoveryFile = serde_json::from_slice(&raw).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     if base_name(&f.zone) != base_name(&b.zone) {
         return Err(invalid(format!("{} is for zone {}, not {}", path.display(), f.zone, b.zone)).into());
     }
@@ -212,8 +252,12 @@ pub fn apply(b: &mut Backend, path: &Path) -> Result<Applied, CommitError> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let base = base_name(&f.zone);
         let ts = unix_now();
-        let to = link_unique(path, dir, |n| candidate(&base, ".conflict-", ts, false, n))?;
-        fs::remove_file(path)?;
+        let to = place_unique(path, &raw, dir, |n| candidate(&base, ".conflict-", ts, false, n), hard_link)?;
+        if let Err(e) = fs::remove_file(path) {
+            // The conflict copy exists; the original stays behind and will be
+            // reported as pending again (callers must not loop on it).
+            warn!("removing {} after keeping it as {}: {e}", path.display(), to.display());
+        }
         warn!(
             "zone {} changed since recovery file {} was written; not applied, kept as {}",
             b.zone,
@@ -378,6 +422,25 @@ mod tests {
         assert_eq!(pending(tmp.path(), "fs.test."), Some(first.clone()));
         std::fs::remove_file(&first).unwrap();
         assert_eq!(pending(tmp.path(), "fs.test."), Some(second));
+    }
+
+    #[test]
+    fn place_falls_back_without_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::write(&src, b"content").unwrap();
+        std::fs::write(tmp.path().join("taken"), b"old").unwrap();
+        let no_links = |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EPERM)) };
+        let names = ["taken", "free"];
+        let p = place_unique(&src, b"content", tmp.path(), |n| names[n as usize].to_string(), no_links).unwrap();
+        assert_eq!(p, tmp.path().join("free"));
+        assert_eq!(std::fs::read(&p).unwrap(), b"content");
+        assert_eq!(std::fs::read(tmp.path().join("taken")).unwrap(), b"old", "never overwrites");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        // Other link errors are not masked.
+        let broken = |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EIO)) };
+        assert!(place_unique(&src, b"x", tmp.path(), |_| "other".into(), broken).is_err());
+        assert!(!tmp.path().join("other").exists());
     }
 
     #[test]

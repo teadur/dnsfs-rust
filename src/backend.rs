@@ -11,8 +11,9 @@
 //!   `TreeFilesystem::snapshot` uses to skip uploads, so it must never contain
 //!   an id that might not be in the zone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{info, warn};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dns::{pack_ops, DnsClient, DnsError, Op, Prereq, Txt, Update};
 use crate::lease::{self, held_prereq, LeaseError, LockValue};
+use crate::recovery::RecoveryFile;
 use crate::store::{
     encode_object, join_txt, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore, Hash, Kind,
     Meta, Object, Snapshot, StoreError,
@@ -194,6 +196,15 @@ pub struct Backend {
     pub lease: Option<LockValue>,
     pub state: State,
     pub zone: String,
+    /// Blobs uploaded (batch returned Ok) since the last successful commit,
+    /// with their bytes. They are in `known` but not reachable from
+    /// `committed`, so another writer's GC may delete them after we lose the
+    /// lease: recovery files must carry them (`recovery_file`). Kept on
+    /// LeaseLost, cleared when a commit lands.
+    pub uncommitted: HashMap<BlobId, Vec<u8>>,
+    /// A `_root` value we sent whose outcome is unknown (the update errored
+    /// and re-reading `_root` failed too). Settled before the next commit.
+    pub uncertain: Option<RootValue>,
     ttl: Duration,
 }
 
@@ -231,6 +242,25 @@ fn outcome_unknown(e: &DnsError) -> bool {
     !matches!(e, DnsError::PrereqFailed | DnsError::Rcode(_))
 }
 
+/// Attempts (and the pause before each retry) when re-reading `_root`/`_lock`
+/// to settle an uncertain commit.
+const REREAD_BACKOFF: [Duration; 3] = [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(300)];
+
+fn get_txt_retrying(c: &DnsClient, name: &str) -> Result<Option<Txt>, DnsError> {
+    let mut last = None;
+    for pause in REREAD_BACKOFF {
+        sleep(pause);
+        match c.get_txt(name) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                warn!("re-reading {name}: {e}");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
 impl Backend {
     /// AXFR the zone, take the lease (read-write), create an empty root if
     /// `_root` is absent (read-write only), and return the committed root
@@ -265,6 +295,8 @@ impl Backend {
             lease: None,
             state: State::ReadOnly,
             zone: zone.to_string(),
+            uncommitted: HashMap::new(),
+            uncertain: None,
             ttl: lease_ttl,
         };
 
@@ -323,9 +355,43 @@ impl Backend {
         CommitError::LeaseLost
     }
 
+    /// The current `_root` and whether `_lock` is still ours (re-read with retries).
+    fn reread(&self) -> Result<(Option<RootValue>, bool), DnsError> {
+        let root = get_txt_retrying(&self.client, ROOT)?.as_ref().and_then(RootValue::parse);
+        let lock = get_txt_retrying(&self.client, LOCK)?.as_ref().and_then(LockValue::parse);
+        Ok((root, lock.is_some() && lock == self.lease))
+    }
+
+    /// Settle `uncertain` by looking at the zone. `_root` == the uncertain
+    /// value → that commit landed: adopt it as `committed`. `_root` still the
+    /// old committed value → it did not land. Anything else → someone else
+    /// wrote: LeaseLost. A read failure leaves `uncertain` set (Dns, retryable).
+    fn settle_uncertain(&mut self) -> Result<(), CommitError> {
+        let Some(sent) = self.uncertain.clone() else { return Ok(()) };
+        let (root, lock_ours) = self.reread().map_err(CommitError::Dns)?;
+        self.uncertain = None;
+        if root.as_ref() == Some(&sent) {
+            info!("earlier commit of generation {} did land", sent.generation);
+            self.committed = Some(sent);
+            self.uncommitted.clear();
+        } else if root != self.committed {
+            return Err(self.lease_lost());
+        }
+        if !lock_ours {
+            return Err(self.lease_lost());
+        }
+        Ok(())
+    }
+
     /// Upload `snap.new_blobs` that are not known to be in the zone, then
     /// atomically replace `_root` (prerequisites: `_root` unchanged, lease held).
+    ///
+    /// A previous commit whose outcome stayed unknown (`uncertain`) is settled
+    /// first by re-reading `_root` and `_lock`, so it cannot cause a spurious
+    /// LeaseLost through a stale `_root` prerequisite.
     pub fn commit(&mut self, snap: &Snapshot) -> Result<(), CommitError> {
+        self.writable()?;
+        self.settle_uncertain()?;
         let held = self.writable()?.clone();
         let lock = held_prereq(&held);
 
@@ -341,7 +407,10 @@ impl Backend {
             let n = batch.len();
             match self.client.update(&Update { prereqs: vec![lock.clone()], ops: batch }) {
                 Ok(()) => {
-                    self.known.extend(blobs[done..done + n].iter().map(|b| b.id.clone()));
+                    for b in &blobs[done..done + n] {
+                        self.known.insert(b.id.clone());
+                        self.uncommitted.insert(b.id.clone(), b.bytes.clone());
+                    }
                     done += n;
                 }
                 Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
@@ -351,7 +420,10 @@ impl Backend {
 
         // 2. The commit pointer.
         if self.committed.as_ref().is_some_and(|c| c.root == snap.root) {
-            return Ok(()); // nothing changed
+            // Nothing changed; anything uploaded is either part of the
+            // committed tree or garbage.
+            self.uncommitted.clear();
+            return Ok(());
         }
         let generation = self.committed.as_ref().map_or(1, |c| c.generation + 1);
         let new = RootValue { root: snap.root.clone(), generation };
@@ -371,7 +443,7 @@ impl Backend {
             Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
             Err(e) if outcome_unknown(&e) => {
                 // The server may or may not have applied it: look.
-                match self.client.get_txt(ROOT) {
+                match get_txt_retrying(&self.client, ROOT) {
                     Ok(cur) => {
                         let cur = cur.as_ref().and_then(RootValue::parse);
                         if cur.as_ref() == Some(&new) {
@@ -382,9 +454,10 @@ impl Backend {
                             return Err(self.lease_lost());
                         }
                     }
-                    // Still unknown; a retry's prerequisite settles it.
+                    // Still unknown: remember, and settle before the next commit.
                     Err(re) => {
                         warn!("re-reading _root after an uncertain commit failed: {re}");
+                        self.uncertain = Some(new);
                         return Err(CommitError::Dns(e));
                     }
                 }
@@ -392,7 +465,40 @@ impl Backend {
             Err(e) => return Err(CommitError::Dns(e)),
         }
         self.committed = Some(new);
+        self.uncommitted.clear();
         Ok(())
+    }
+
+    /// The recovery file for `snap` (the unsaved tree): every object it needs
+    /// that might not survive in the zone, i.e. `snap.new_blobs` plus the
+    /// reachable blobs we uploaded but never committed (another writer's GC
+    /// may delete those once our lease is gone). Base is `committed`.
+    pub fn recovery_file(&self, snap: &Snapshot) -> RecoveryFile {
+        let mut blobs: Vec<Blob> = Vec::new();
+        let mut seen = HashSet::new();
+        for b in &snap.new_blobs {
+            if seen.insert(b.id.clone()) {
+                blobs.push(b.clone());
+            }
+        }
+        let mut extra: Vec<&BlobId> =
+            snap.reachable.iter().filter(|id| self.uncommitted.contains_key(*id) && !seen.contains(*id)).collect();
+        extra.sort();
+        for id in extra {
+            blobs.push(Blob { id: id.clone(), bytes: self.uncommitted[id].clone() });
+        }
+        let blobs = blobs
+            .into_iter()
+            .map(|b| {
+                // Stored bytes are always ASCII (base64 or JSON).
+                let s = String::from_utf8(b.bytes).unwrap_or_else(|e| {
+                    warn!("object {} is not UTF-8", record_name(&b.id));
+                    String::from_utf8_lossy(e.as_bytes()).into_owned()
+                });
+                (b.id, s)
+            })
+            .collect();
+        RecoveryFile { zone: self.zone.clone(), base_root: self.committed.clone(), new_root: snap.root.clone(), blobs }
     }
 
     /// Delete the blobs in `known − reachable`. `reachable` must be the set of
@@ -402,6 +508,12 @@ impl Backend {
     /// records deleted.
     pub fn gc(&mut self, reachable: &HashSet<BlobId>) -> Result<usize, CommitError> {
         let held = self.writable()?.clone();
+        if self.uncertain.is_some() {
+            // We do not know which root is committed, so we cannot know
+            // whether `reachable` covers it. Skip until a commit settles it.
+            warn!("skipping GC: the outcome of the last commit is still unknown");
+            return Ok(0);
+        }
         let lock = held_prereq(&held);
         let ids = gc_candidates(&self.known, reachable, self.committed.as_ref());
         if ids.is_empty() {
@@ -519,6 +631,47 @@ mod tests {
         let committed = RootValue { root: r.hash.clone(), generation: 3 };
         assert_eq!(gc_candidates(&known, &HashSet::from([b.clone()]), Some(&committed)), vec![a.clone()]);
         assert_eq!(gc_candidates(&known, &HashSet::new(), None).len(), 3);
+    }
+
+    fn offline_backend() -> Backend {
+        let key = crate::dns::parse_key_file(
+            "key \"k\" { algorithm hmac-sha256; secret \"R6P+omujFIP3+/8rPV9e/IcINNXiJPp2DCj2bNelLUk=\"; };",
+        )
+        .unwrap();
+        Backend {
+            client: DnsClient::new("127.0.0.1:9", "fs.test.", key).unwrap(),
+            known: HashSet::new(),
+            committed: Some(RootValue { root: hash_bytes(b"base"), generation: 4 }),
+            lease: None,
+            state: State::LeaseLost,
+            zone: "fs.test.".into(),
+            uncommitted: HashMap::new(),
+            uncertain: None,
+            ttl: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn recovery_file_includes_uncommitted_reachable_blobs() {
+        let mut b = offline_backend();
+        let blob = |s: &str| crate::store::chunk_data(s.as_bytes()).remove(0);
+        let (uploaded, stale, fresh) = (blob("uploaded"), blob("stale"), blob("fresh"));
+        for x in [&uploaded, &stale] {
+            b.known.insert(x.id.clone());
+            b.uncommitted.insert(x.id.clone(), x.bytes.clone());
+        }
+        let snap = Snapshot {
+            root: fresh.id.hash.clone(),
+            reachable: HashSet::from([uploaded.id.clone(), fresh.id.clone()]),
+            new_blobs: vec![fresh.clone()],
+        };
+        let f = b.recovery_file(&snap);
+        assert_eq!(f.zone, "fs.test.");
+        assert_eq!(f.base_root, b.committed);
+        assert_eq!(f.new_root, snap.root);
+        let got = f.to_blobs().unwrap();
+        // new_blobs plus reachable ∩ uncommitted; unreachable `stale` left out.
+        assert_eq!(got, vec![fresh, uploaded]);
     }
 
     #[test]

@@ -333,3 +333,131 @@ fn extract_writes_files() {
     // Non-empty output dir is refused.
     assert!(matches!(recovery::extract(&f, &client(), &out), Err(MountError::Io(_))));
 }
+
+fn set_root_raw(v: &RootValue) {
+    client()
+        .update(&Update {
+            prereqs: vec![],
+            ops: vec![
+                Op::DeleteRrset { name: "_root".into() },
+                Op::AddTxt { name: "_root".into(), value: v.to_txt(), ttl: 0 },
+            ],
+        })
+        .unwrap();
+}
+
+fn upload_raw(blobs: &[Blob]) {
+    let ops = blobs
+        .iter()
+        .map(|b| Op::AddTxt { name: record_name(&b.id), value: split_txt(&b.bytes), ttl: 86400 })
+        .collect();
+    client().update(&Update { prereqs: vec![], ops }).unwrap();
+}
+
+#[test]
+#[ignore]
+fn recovery_after_lease_loss_keeps_uncommitted_uploads() {
+    reset_zone(&client());
+    let (mut a, root, _) = rw(false);
+    let base = RootValue { root: root.clone(), generation: 1 };
+    // `_root` moves (same tree, new generation) so A's uploads land but its
+    // `_root` swap fails.
+    set_root_raw(&RootValue { root: root.clone(), generation: 5 });
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
+    let tree = T::Dir(vec![
+        ("f", T::File(b"uploaded but never committed")),
+        ("d", T::Dir(vec![("g", T::File(&big))])),
+    ]);
+    let s = snap(&tree, &a.known);
+    assert!(matches!(a.commit(&s), Err(CommitError::LeaseLost)));
+    let ids: HashSet<BlobId> = s.new_blobs.iter().map(|b| b.id.clone()).collect();
+    assert!(ids.is_subset(&blob_ids_in_zone()), "uploads landed");
+    assert!(ids.iter().all(|id| a.uncommitted.contains_key(id)));
+
+    // A forced writer mounts and its mount-time GC deletes A's uploads.
+    let (mut b, broot, _) = rw(true);
+    assert_eq!(b.gc(&HashSet::from([BlobId { kind: Kind::Node, hash: broot }])).unwrap(), ids.len());
+    assert!(blob_ids_in_zone().is_disjoint(&ids));
+
+    // After the loss, a snapshot against `known` has no new blobs (they were
+    // uploaded), yet the recovery file must still carry all of them.
+    let s2 = snap(&tree, &a.known);
+    assert!(s2.new_blobs.is_empty());
+    let f = a.recovery_file(&s2);
+    assert_eq!(f.base_root, Some(base));
+    assert_eq!(f.new_root, s.root);
+    let in_file: HashSet<BlobId> = f.blobs.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(in_file, s.reachable);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = recovery::write(dir.path(), &f).unwrap();
+    let back = recovery::read(&path).unwrap();
+    let out = dir.path().join("out");
+    recovery::extract(&back, &client(), &out).unwrap();
+    assert_eq!(std::fs::read(out.join("f")).unwrap(), b"uploaded but never committed");
+    assert_eq!(std::fs::read(out.join("d/g")).unwrap(), big);
+    b.close().unwrap();
+}
+
+/// A commit of `s1` whose outcome A never learned (simulated: the zone holds
+/// it, A only has it as `uncertain`).
+fn uncertain_setup(landed: bool) -> (Backend, Snapshot, RootValue) {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
+    upload_raw(&s1.new_blobs);
+    for blob in &s1.new_blobs {
+        a.known.insert(blob.id.clone());
+        a.uncommitted.insert(blob.id.clone(), blob.bytes.clone());
+    }
+    let sent = RootValue { root: s1.root.clone(), generation: 2 };
+    if landed {
+        set_root_raw(&sent);
+    }
+    a.uncertain = Some(sent.clone());
+    (a, s1, sent)
+}
+
+#[test]
+#[ignore]
+fn uncertain_commit_that_landed_is_adopted() {
+    let (mut a, s1, sent) = uncertain_setup(true);
+    let before = blob_ids_in_zone();
+    assert_eq!(a.gc(&HashSet::new()).unwrap(), 0, "GC waits until the commit is settled");
+    assert_eq!(blob_ids_in_zone(), before);
+    let s2 = snap(&T::Dir(vec![("one", T::File(b"first")), ("two", T::File(b"second"))]), &a.known);
+    a.commit(&s2).unwrap();
+    assert_eq!(root_in_zone(), Some(RootValue { root: s2.root.clone(), generation: 3 }));
+    assert_eq!(a.committed, root_in_zone());
+    assert!(a.uncertain.is_none());
+    assert!(a.uncommitted.is_empty());
+    assert_eq!(a.state, State::Writable);
+    assert_ne!(sent.root, s2.root);
+    // Unchanged file "one" was not re-uploaded: it was in `known`.
+    assert!(s1.new_blobs.iter().filter(|b| b.id.hash != s1.root).all(|b| !s2.new_blobs.contains(b)));
+    a.close().unwrap();
+}
+
+#[test]
+#[ignore]
+fn uncertain_commit_that_did_not_land_is_dropped() {
+    let (mut a, _, _) = uncertain_setup(false);
+    let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
+    a.commit(&s2).unwrap();
+    assert_eq!(root_in_zone(), Some(RootValue { root: s2.root.clone(), generation: 2 }));
+    assert!(a.uncertain.is_none());
+    a.close().unwrap();
+}
+
+#[test]
+#[ignore]
+fn uncertain_commit_with_foreign_root_is_lease_lost() {
+    let (mut a, _, _) = uncertain_setup(false);
+    let foreign = RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 7 };
+    set_root_raw(&foreign);
+    let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
+    assert!(matches!(a.commit(&s2), Err(CommitError::LeaseLost)));
+    assert_eq!(a.state, State::LeaseLost);
+    assert_eq!(root_in_zone(), Some(foreign));
+    a.close().unwrap();
+}
