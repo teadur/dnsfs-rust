@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 pub type Hash = String;
@@ -32,6 +32,31 @@ pub struct BlobId {
 pub struct Blob {
     pub id: BlobId,
     pub bytes: Vec<u8>,
+}
+
+/// Blobs available for loading a tree, keyed by id; values are stored bytes.
+#[derive(Clone, Debug, Default)]
+pub struct BlobStore {
+    pub blobs: HashMap<BlobId, Vec<u8>>,
+}
+
+impl BlobStore {
+    /// The blob for `id`, or `StoreError::Missing`.
+    pub fn get(&self, id: &BlobId) -> Result<Blob, StoreError> {
+        self.blobs
+            .get(id)
+            .map(|b| Blob { id: id.clone(), bytes: b.clone() })
+            .ok_or_else(|| StoreError::Missing(id.clone()))
+    }
+}
+
+/// Result of serialising a tree: its root dir hash, every blob it references,
+/// and those blobs (with bytes) that were not in the caller's `known` set.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub root: Hash,
+    pub reachable: HashSet<BlobId>,
+    pub new_blobs: Vec<Blob>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -81,6 +106,7 @@ pub enum StoreError {
     TooLarge(usize),
     Decode(String),
     HashMismatch(BlobId),
+    Missing(BlobId),
 }
 
 impl fmt::Display for StoreError {
@@ -89,6 +115,7 @@ impl fmt::Display for StoreError {
             StoreError::TooLarge(n) => write!(f, "object too large: {n} bytes (max {MAX_OBJECT_BYTES})"),
             StoreError::Decode(m) => write!(f, "decode error: {m}"),
             StoreError::HashMismatch(id) => write!(f, "hash mismatch for {}", record_name(id)),
+            StoreError::Missing(id) => write!(f, "missing object {}", record_name(id)),
         }
     }
 }

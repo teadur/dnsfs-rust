@@ -1,5 +1,9 @@
 use fuser::FileAttr;
 
+/// Returned by `data()`/`contents()` for inode kinds that have none.
+static EMPTY_DATA: Vec<u8> = Vec::new();
+static EMPTY_CONTENTS: Vec<u64> = Vec::new();
+
 #[derive(Debug,Clone,PartialEq)]
 pub struct FileInode {
     pub inode_num: u64,
@@ -16,10 +20,10 @@ pub struct LinkInode {
     pub inode_num: u64,
     pub attrs: FileAttr,
     pub path: String,
-    pub target: u64, 
     pub name: String,
     pub parent: u64,
     pub num_links: u32,
+    /// Literal symlink text as passed to symlink(2); returned verbatim by readlink.
     pub target_path: String,
 }
 
@@ -50,8 +54,6 @@ pub trait InodeTrait {
     fn parent(&self) -> u64;
     fn name(&self) -> &String;
     fn contents(&self) -> &Vec<u64>;
-    fn target(&self) -> Option<u64>;
-    fn get_symlink_data(&self) -> Option<&String>;
     fn set_attrs(&mut self, _: FileAttr);
     #[allow(dead_code)]
     fn set_path(&mut self, _: String);
@@ -61,20 +63,11 @@ pub trait InodeTrait {
     fn set_data(&mut self, _: Vec<u8>);
     fn set_name(&mut self, _: String);
     fn set_contents(&mut self, _: Vec<u64>);
-    fn set_link_target(&mut self, _: u64);
     fn set_symlink_data(&mut self, _: String);
     fn write_data(&mut self, _: &[u8], _: usize);
 }
 
 impl InodeTrait for Inode {
-    fn target(&self) -> Option<u64> {
-        match self {
-            Inode::FileInode(_) => return None,
-            Inode::DirectoryInode(_) => return None,
-            Inode::LinkInode(ref c) => return Some(c.target),
-        }
-    }
-
     fn inode_num(&self) -> u64 {
         match self {
             Inode::FileInode(ref a) => return a.inode_num.clone(),
@@ -102,22 +95,7 @@ impl InodeTrait for Inode {
     fn data(&self) -> &Vec<u8> {
         match self {
             Inode::FileInode(ref a) => return &a.data,
-            Inode::DirectoryInode(_) => todo!(),
-            Inode::LinkInode(_) => todo!(),
-        };
-    }
-
-    fn get_symlink_data(&self) -> Option<&String> {
-        match self {
-            Inode::FileInode(_) => todo!(),
-            Inode::DirectoryInode(_) => todo!(),
-            Inode::LinkInode(ref c) => {
-                if c.target_path.len() > 0 {
-                    return Some(&(c.target_path));
-                } else {
-                    return None;
-                }
-            },
+            Inode::DirectoryInode(_) | Inode::LinkInode(_) => return &EMPTY_DATA,
         };
     }
 
@@ -139,9 +117,8 @@ impl InodeTrait for Inode {
 
     fn contents(&self) -> &Vec<u64> {
         match self {
-            Inode::FileInode(_) => todo!(),
             Inode::DirectoryInode(ref b) => return &b.contents,
-            Inode::LinkInode(_) => todo!(),
+            Inode::FileInode(_) | Inode::LinkInode(_) => return &EMPTY_CONTENTS,
         }
     }
 
@@ -183,14 +160,6 @@ impl InodeTrait for Inode {
             Inode::FileInode(ref mut a) =>  a.parent = parent,
             Inode::DirectoryInode(ref mut b) =>  b.parent = parent,
             Inode::LinkInode(ref mut c) => c.parent = parent,
-        };
-    }
-
-    fn set_link_target(&mut self, target: u64) {
-        match self {
-            Inode::FileInode(_) =>  todo!(),
-            Inode::DirectoryInode(_) => todo!(),
-            Inode::LinkInode(ref mut c) => c.target = target,
         };
     }
 

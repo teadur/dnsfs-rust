@@ -23,7 +23,7 @@ fn main() {
     };
 
     info!("Mount point set to {}", &mountpoint);
-    let fs = TreeFilesystem::new(&data, &mountpoint);
+    let fs = TreeFilesystem::new(&data);
 
     let mut options = Vec::new();
     options.push(MountOption::FSName("jakefs".to_string()));

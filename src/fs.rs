@@ -8,12 +8,22 @@ use libc::{EBADF, EPERM, EACCES, S_ISGID, ENOENT, ENOSYS, EINVAL, EEXIST};
 use libc::{W_OK, R_OK, X_OK, O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE};
 use std::time::{SystemTime, Duration};
 use fuser::{TimeOrNow, FileAttr, FileType, Filesystem, Request, ReplyAttr, ReplyData, ReplyEntry, ReplyDirectory, ReplyEmpty, ReplyOpen, ReplyWrite, ReplyCreate, MountOption, ReplyStatfs};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::UNIX_EPOCH;
+use crate::store::{
+    chunk_data, decode_chunk, decode_object, encode_object, Blob, BlobId, BlobStore, Hash, Kind,
+    Meta, Object, Snapshot, StoreError, CHUNK_SIZE,
+};
 
 const FILE_HANDLE_READ_BIT: u64 = 1 << 63;
 const FILE_HANDLE_WRITE_BIT: u64 = 1 << 62;
 
 const FMODE_EXEC: i32 = 0x20;
+
+const ROOT_INO: u64 = 1;
+/// Preferred I/O size reported in `st_blksize` (one data chunk).
+const BLKSIZE: u32 = CHUNK_SIZE as u32;
+const OBJECT_VERSION: u8 = 1;
 
 #[derive(Debug)]
 pub struct TreeFilesystem {
@@ -21,22 +31,26 @@ pub struct TreeFilesystem {
     cur_inode: u64,
     block_size: u32,
     file_handles: BTreeMap<u64, u64>,
-    mountpoint: String,
+    /// Node-object hash per inode; valid only while the inode and its subtree are unchanged.
+    hash_cache: HashMap<u64, Hash>,
+    /// Data-chunk hashes per file inode.
+    chunk_cache: HashMap<u64, Vec<Hash>>,
 }
 
 impl TreeFilesystem {
-    pub fn new(contents: &BTreeMap<String, String>, mountpoint: &String) -> TreeFilesystem {
-        let tree = BTreeMap::new();
-        let file_handles = BTreeMap::new();
-        let mut fs = TreeFilesystem{
-            tree: tree,
+    fn blank() -> TreeFilesystem {
+        TreeFilesystem {
+            tree: BTreeMap::new(),
             cur_inode: 0,
             block_size: 512,
-            file_handles: file_handles,
-            mountpoint: mountpoint.to_string(),
-        };
+            file_handles: BTreeMap::new(),
+            hash_cache: HashMap::new(),
+            chunk_cache: HashMap::new(),
+        }
+    }
 
-        let _ = fs.create_inode("/".to_string(), FileType::Directory, 0o755, 0, 1000, 1000, 0, "".to_string());
+    pub fn new(contents: &BTreeMap<String, String>) -> TreeFilesystem {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
 
         for (name, data) in contents {
             let _ = fs.create_inode(name.clone(), FileType::RegularFile, 0o644, data.to_string().len() as u64, 1000, 1000, 1, data.to_string());
@@ -45,31 +59,191 @@ impl TreeFilesystem {
         fs
     }
 
-    fn resolve_symlink(&self, inode: &Inode) -> Option<&Inode> {
-        let mut target = match inode.target() {
-            Some(a) => a.clone(),
-            None => return None, // If the current inode's target is None, then this is not a
-                                 // symlink, bro
-        };
-
-        let mut cur_ino = inode.clone();
-
-        while target != 0 {
-            cur_ino = match self.get_inode(target) {
-                Some(a) => {
-                    target = match a.target() {
-                        Some(b) => b.clone(),
-                        None => 0,
-                    };
-                    a.clone()
-                },
-                None => break,
-            };
-        }
-
-        self.get_inode(cur_ino.inode_num())
+    /// A filesystem holding only the root directory (ino 1, mode 0o755).
+    pub fn empty(uid: u32, gid: u32) -> Self {
+        let mut fs = TreeFilesystem::blank();
+        let _ = fs.create_inode("/".to_string(), FileType::Directory, 0o755, 0, uid, gid, 0, "".to_string());
+        fs
     }
-    
+
+}
+
+// Object (DNS backend) API; callers arrive with the backend/mount wiring.
+#[allow(dead_code)]
+impl TreeFilesystem {
+    /// Build the tree rooted at dir object `root`. Inode numbers are assigned
+    /// depth-first in sorted entry order, root = 1. Missing or invalid objects → Err.
+    pub fn from_objects(root: &Hash, store: &BlobStore) -> Result<Self, StoreError> {
+        let mut fs = TreeFilesystem::blank();
+        fs.load_node(root, store, "/".to_string(), "/".to_string(), 0)?;
+        if !matches!(fs.get_inode(ROOT_INO), Some(Inode::DirectoryInode(_))) {
+            return Err(StoreError::Decode("root object is not a directory".into()));
+        }
+        Ok(fs)
+    }
+
+    /// Load object `hash` as a new inode (and its subtree); returns its ino.
+    fn load_node(&mut self, hash: &Hash, store: &BlobStore, path: String, name: String, parent: u64) -> Result<u64, StoreError> {
+        let obj = decode_object(&store.get(&BlobId { kind: Kind::Node, hash: hash.clone() })?)?;
+        self.cur_inode += 1;
+        let ino = self.cur_inode;
+        let inode = match obj {
+            Object::File { meta, size, chunks, .. } => {
+                let mut data = Vec::with_capacity(size.min(64 << 20) as usize);
+                for c in &chunks {
+                    data.extend(decode_chunk(&store.get(&BlobId { kind: Kind::Data, hash: c.clone() })?)?);
+                }
+                if data.len() as u64 != size {
+                    return Err(StoreError::Decode(format!("file {hash}: size {size} but chunks hold {}", data.len())));
+                }
+                self.chunk_cache.insert(ino, chunks);
+                let attrs = self.attrs_from_meta(ino, FileType::RegularFile, &meta, size, 1);
+                Inode::FileInode(FileInode { inode_num: ino, attrs, path, data, num_links: 1, name, parent })
+            }
+            Object::Symlink { meta, target, .. } => {
+                let attrs = self.attrs_from_meta(ino, FileType::Symlink, &meta, target.len() as u64, 1);
+                Inode::LinkInode(LinkInode { inode_num: ino, attrs, path, name, parent, num_links: 1, target_path: target })
+            }
+            Object::Dir { meta, entries, .. } => {
+                // Insert the dir first so children can refer to it, then fill in contents.
+                let attrs = self.attrs_from_meta(ino, FileType::Directory, &meta, 0, 2);
+                self.set_inode(ino, Inode::DirectoryInode(DirectoryInode {
+                    inode_num: ino, attrs, path: path.clone(), contents: Vec::new(), num_links: 2, parent, name,
+                }));
+                let mut contents = Vec::with_capacity(entries.len());
+                let mut subdirs = 0;
+                for (child_name, child_hash) in &entries {
+                    if child_name.is_empty() || child_name == "." || child_name == ".." || child_name.contains('/') || child_name.contains('\0') {
+                        return Err(StoreError::Decode(format!("dir {hash}: invalid entry name {child_name:?}")));
+                    }
+                    let child_path = Path::new(&path).join(child_name).to_string_lossy().to_string();
+                    let child = self.load_node(child_hash, store, child_path, child_name.clone(), ino)?;
+                    if matches!(self.get_inode(child), Some(Inode::DirectoryInode(_))) {
+                        subdirs += 1;
+                    }
+                    contents.push(child);
+                }
+                let Some(Inode::DirectoryInode(mut d)) = self.tree.remove(&ino) else { unreachable!() };
+                d.contents = contents;
+                d.num_links = 2 + subdirs;
+                d.attrs.nlink = 2 + subdirs;
+                Inode::DirectoryInode(d)
+            }
+        };
+        self.set_inode(ino, inode);
+        self.hash_cache.insert(ino, hash.clone());
+        Ok(ino)
+    }
+
+    fn attrs_from_meta(&self, ino: u64, kind: FileType, meta: &Meta, size: u64, nlink: u32) -> FileAttr {
+        let ctime = time_from_pair(meta.ctime);
+        FileAttr {
+            ino,
+            size,
+            blocks: (size + self.block_size as u64 - 1) / self.block_size as u64,
+            atime: time_from_pair(meta.atime),
+            mtime: time_from_pair(meta.mtime),
+            ctime,
+            crtime: ctime,
+            kind,
+            perm: meta.mode,
+            nlink,
+            uid: meta.uid,
+            gid: meta.gid,
+            rdev: 0,
+            flags: 0,
+            blksize: BLKSIZE,
+        }
+    }
+
+    /// Serialise the tree. Only inodes without a cached hash are re-encoded;
+    /// blobs whose id is absent from `known` are (re)produced in `new_blobs`.
+    pub fn snapshot(&mut self, known: &HashSet<BlobId>) -> Result<Snapshot, StoreError> {
+        let mut acc = SnapAcc { known, reachable: HashSet::new(), new_blobs: Vec::new() };
+        let root = self.snap_node(ROOT_INO, &mut acc)?;
+        Ok(Snapshot { root, reachable: acc.reachable, new_blobs: acc.new_blobs })
+    }
+
+    fn snap_node(&mut self, ino: u64, acc: &mut SnapAcc) -> Result<Hash, StoreError> {
+        let node = self.tree.get(&ino)
+            .ok_or_else(|| StoreError::Decode(format!("inode {ino} missing from tree")))?;
+        let meta = meta_from_attrs(node.attrs());
+        // Children first: their hashes go into this dir's object, and every
+        // descendant blob must land in `reachable` even when unchanged.
+        let obj = match node {
+            Inode::FileInode(f) => {
+                let all_known = |hs: &Vec<Hash>| {
+                    hs.iter().all(|h| acc.known.contains(&BlobId { kind: Kind::Data, hash: h.clone() }))
+                };
+                let chunks = match self.chunk_cache.get(&ino).filter(|hs| all_known(hs)) {
+                    Some(hs) => {
+                        for h in hs {
+                            acc.reachable.insert(BlobId { kind: Kind::Data, hash: h.clone() });
+                        }
+                        hs.clone()
+                    }
+                    None => {
+                        let blobs = chunk_data(&f.data);
+                        let hs: Vec<Hash> = blobs.iter().map(|b| b.id.hash.clone()).collect();
+                        for b in blobs {
+                            acc.add(b);
+                        }
+                        self.chunk_cache.insert(ino, hs.clone());
+                        hs
+                    }
+                };
+                Object::File { v: OBJECT_VERSION, meta, size: f.data.len() as u64, chunks }
+            }
+            Inode::LinkInode(l) => Object::Symlink { v: OBJECT_VERSION, meta, target: l.target_path.clone() },
+            Inode::DirectoryInode(d) => {
+                let children = d.contents.clone();
+                let mut entries = BTreeMap::new();
+                for child in children {
+                    let h = self.snap_node(child, acc)?;
+                    let name = self.tree.get(&child).map(|c| c.name().clone()).unwrap_or_default();
+                    if entries.insert(name.clone(), h).is_some() {
+                        return Err(StoreError::Decode(format!("duplicate entry {name:?} in inode {ino}")));
+                    }
+                }
+                Object::Dir { v: OBJECT_VERSION, meta, entries }
+            }
+        };
+        if let Some(h) = self.hash_cache.get(&ino) {
+            let id = BlobId { kind: Kind::Node, hash: h.clone() };
+            if acc.known.contains(&id) {
+                acc.reachable.insert(id);
+                return Ok(h.clone());
+            }
+        }
+        let blob = encode_object(&obj)?;
+        let h = blob.id.hash.clone();
+        acc.add(blob);
+        self.hash_cache.insert(ino, h.clone());
+        Ok(h)
+    }
+
+    /// Forget cached hashes of `ino` and all its ancestors (and its file chunks).
+    pub fn mark_dirty(&mut self, ino: u64) {
+        self.chunk_cache.remove(&ino);
+        let mut cur = ino;
+        loop {
+            self.hash_cache.remove(&cur);
+            match self.get_inode(cur) {
+                Some(n) if cur != ROOT_INO && n.parent() != 0 => cur = n.parent(),
+                _ => break,
+            }
+        }
+        // An inode already gone from the tree (e.g. unlinked) has no parent link
+        // left to follow; the caller is expected to mark the parent too.
+    }
+
+    /// True iff some inode lacks a cached hash, i.e. the root's hash is not cached.
+    pub fn is_dirty(&self) -> bool {
+        !self.hash_cache.contains_key(&ROOT_INO)
+    }
+}
+
+impl TreeFilesystem {    
     fn create_inode(&mut self, path: String, ino_type: FileType, mode: u16, size: u64, uid: u32, gid: u32, parent: u64, data: String) -> &Inode {
         let curtime = SystemTime::now();
         self.cur_inode += 1;
@@ -88,7 +262,7 @@ impl TreeFilesystem {
             gid: gid,
             rdev: 0,
             flags: 0,
-            blksize: self.block_size,
+            blksize: BLKSIZE,
         };
 
         let mut name = path.clone();
@@ -132,7 +306,7 @@ impl TreeFilesystem {
         self.get_inode(self.cur_inode).unwrap()
     }
 
-    fn create_symlink(&mut self, path: String, mode: u16, size: u64, uid: u32, gid: u32, parent: u64, target: u64, target_path: String) -> &Inode {
+    fn create_symlink(&mut self, path: String, mode: u16, size: u64, uid: u32, gid: u32, parent: u64, target_path: String) -> &Inode {
         let curtime = SystemTime::now();
         self.cur_inode += 1;
         let attr = FileAttr{
@@ -150,7 +324,7 @@ impl TreeFilesystem {
             gid: gid,
             rdev: 0,
             flags: 0,
-            blksize: self.block_size,
+            blksize: BLKSIZE,
         };
 
         let mut name = path.clone();
@@ -162,7 +336,6 @@ impl TreeFilesystem {
             inode_num: self.cur_inode,
             attrs: attr,
             path: path.clone(),
-            target: target,
             num_links: attr.nlink,
             parent: parent,
             name: name,
@@ -176,14 +349,6 @@ impl TreeFilesystem {
             pcontents.push(self.cur_inode);
             parent_inode.set_contents(pcontents);
             self.set_inode(parent_inode.inode_num(), parent_inode);
-        }
-
-        if let Some(target_ino) = self.get_inode(target) {
-            let mut mod_target = target_ino.clone();
-            let mut attrs = target_ino.attrs().clone();
-            attrs.nlink += 1;
-            mod_target.set_attrs(attrs);
-            self.set_inode(target, mod_target);
         }
 
         self.set_inode(self.cur_inode, inode);
@@ -292,22 +457,69 @@ impl TreeFilesystem {
 
 }
 
+/// Accumulates blobs while walking the tree in `snapshot`.
+struct SnapAcc<'a> {
+    known: &'a HashSet<BlobId>,
+    reachable: HashSet<BlobId>,
+    new_blobs: Vec<Blob>,
+}
+
+impl SnapAcc<'_> {
+    /// Record `b` as reachable; queue it for upload if not known and not queued yet.
+    fn add(&mut self, b: Blob) {
+        if self.reachable.insert(b.id.clone()) && !self.known.contains(&b.id) {
+            self.new_blobs.push(b);
+        }
+    }
+}
+
+fn meta_from_attrs(a: &FileAttr) -> Meta {
+    Meta {
+        mode: a.perm & 0o7777,
+        uid: a.uid,
+        gid: a.gid,
+        atime: time_to_pair(a.atime),
+        mtime: time_to_pair(a.mtime),
+        ctime: time_to_pair(a.ctime),
+    }
+}
+
+/// SystemTime → (seconds since epoch, nanoseconds in [0, 1e9)), floor semantics.
+fn time_to_pair(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                (-(d.as_secs() as i64), 0)
+            } else {
+                (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+            }
+        }
+    }
+}
+
+fn time_from_pair((secs, nanos): (i64, u32)) -> SystemTime {
+    let nanos = Duration::from_nanos(nanos.min(999_999_999) as u64);
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::from_secs(secs as u64) + nanos
+    } else {
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + nanos
+    }
+}
+
 impl Filesystem for TreeFilesystem {
     fn getattr(&mut self, __req: &Request, ino: u64, reply: ReplyAttr) {
         info!("getattr(ino={})", ino);
-        let inode_data = match self.get_inode(ino) {
-            Some(a) => match a {
-                Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-                Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-                _ => todo!(),
-            },
+        let attrs = match self.get_inode(ino) {
+            Some(a) => *a.attrs(),
             None => {
                 reply.error(ENOENT);
                 return;
             },
         };
         let ttl = Duration::from_secs(1);
-        reply.attr(&ttl, inode_data.attrs());
+        reply.attr(&ttl, &attrs);
     }
 
     fn readdir(&mut self, _req: &Request, ino: u64, fh: u64, offset: i64, mut reply: ReplyDirectory) {
@@ -372,19 +584,9 @@ impl Filesystem for TreeFilesystem {
     fn read(&mut self, req: &Request, ino: u64, fh: u64, offset: i64, size: u32, flags: i32, _lock: Option<u64>, reply: ReplyData) {
         info!("read(ino={}, fh={}, offset={}, size={}, flags={})", ino, fh, offset, size, flags);
 
+        // Symlinks are never read here: the kernel resolves them via readlink.
         let ino_data = match self.get_inode(ino) {
-            Some(a) => match a {
-		Inode::FileInode(ref a) => Inode::FileInode(a.clone()),
-		Inode::DirectoryInode(ref b) => Inode::DirectoryInode(b.clone()),
-		Inode::LinkInode(ref c) => {
-                    if let Some(target_ino) = self.resolve_symlink(a) {
-                        //Inode::FileInode(FileInode(target_ino.clone()))
-                        target_ino.clone()
-                    } else {
-                        Inode::LinkInode(c.clone())
-                    }
-                },
-            },
+            Some(a) => a.clone(),
             None => {
                 info!("EPERM");
                 reply.error(EPERM);
@@ -442,11 +644,12 @@ impl Filesystem for TreeFilesystem {
         info!("open(inode={}, flags={}, mode={}, acc={})", inode, flags, mode, acc);
 
         let ino_data = match self.get_inode(inode) {
-            Some(a) => match a {
-                Inode::FileInode(ref b) => Inode::FileInode(b.clone()),
-                Inode::DirectoryInode(ref c) => Inode::DirectoryInode(c.clone()),
-                _ => todo!(),
+            Some(Inode::LinkInode(_)) => {
+                // The kernel follows symlinks itself; opening the link inode is O_PATH-like.
+                reply.error(libc::ELOOP);
+                return;
             },
+            Some(a) => a.clone(),
             None => {
                 reply.error(ENOSYS);
                 return;
@@ -858,84 +1061,35 @@ impl Filesystem for TreeFilesystem {
         if let Some(parent_ino) = self.get_inode(parent) {
             if self.can_write(parent_ino.attrs().perm, parent_ino.attrs().uid, parent_ino.attrs().gid, req.uid(), req.gid()) {
                 let path = Path::new(parent_ino.path()).join(link_name);
-                // TODO: This will need to be modified so that we can get the full path when we
-                // have directories working
-                let target_path = Path::new(&"/".to_string()).join(target);
-
-                if let Some(target_ino) = self.get_inode_by_path(target_path.to_string_lossy().to_string()) {
-                    // This gets the target path based upon the mountpoint of the filesystem; this
-                    // allows tools like ls and readlink and such to actually find the target,
-                    // since the paths in this filesystem are based upon "/"
-                    //
-                    // NOTE: Maybe we need to change the root inode to something other than "/"? 
-                    // Doubt this will work but idk
-                    let canonical_target = Path::new(&self.mountpoint)
-                        .join(
-                            Path::new(target_ino.path())
-                                .strip_prefix("/")
-                                .unwrap()
-                    );
-
-                    let link = self.create_symlink(path.to_string_lossy().to_string(), 
-                                                    0o777, 
-                                                    target.to_string_lossy().len() as u64, 
-                                                    req.uid(), 
-                                                    req.gid(), 
-                                                    parent, 
-                                                    target_ino.inode_num(),
-                                                    canonical_target.to_string_lossy().to_string(),
-                    );
-
-                    reply.entry(&Duration::new(0, 0), &link.attrs(), 0);
-                    return;
-                } else {
-                    let link = self.create_symlink(path.to_string_lossy().to_string(), 
-                                                    0o777, 
-                                                    target.to_string_lossy().len() as u64, 
-                                                    req.uid(), 
-                                                    req.gid(), 
-                                                    parent, 
-                                                    0,
-                                                    target.to_string_lossy().to_string(),
-                    );
-
-                    reply.entry(&Duration::new(0, 0), &link.attrs(), 0);
-                    return;
-                }
+                // POSIX: the target is stored verbatim and never resolved here.
+                let target_text = target.to_string_lossy().to_string();
+                let link = self.create_symlink(path.to_string_lossy().to_string(),
+                                               0o777,
+                                               target_text.len() as u64,
+                                               req.uid(),
+                                               req.gid(),
+                                               parent,
+                                               target_text,
+                );
+                reply.entry(&Duration::new(0, 0), &link.attrs(), 0);
             } else {
                 reply.error(EACCES);
-                return;
             }
         } else {
             info!("Could not find parent of symlink");
             reply.error(EPERM);
-            return;
         }
     }
 
-    fn readlink(&mut self, req: &Request, inode: u64, reply: ReplyData) {
+    fn readlink(&mut self, _req: &Request, inode: u64, reply: ReplyData) {
         info!("readlink(inode={})", inode);
-
-        let link_inode = self.get_inode(inode).unwrap();
-        if let Some(target_ino) = self.resolve_symlink(link_inode) {
-            if self.can_read(target_ino.attrs().perm, target_ino.attrs().uid, target_ino.attrs().gid, req.uid(), req.gid()) {
-                if let Some(symlink_data) = link_inode.get_symlink_data() {
-                    reply.data(&symlink_data.as_bytes());
-                    return;
-                } else {
-                    reply.data(b"");
-                    return;
-                }
-            } else {
-                info!("Can't read");
-                reply.error(EACCES);
-                return;
-            }
+        match self.get_inode(inode) {
+            Some(Inode::LinkInode(l)) => reply.data(l.target_path.as_bytes()),
+            Some(_) => reply.error(EINVAL),
+            None => reply.error(ENOENT),
         }
-
-        reply.error(ENOSYS);
     }
-    
+
 
     //fn link(&mut self, _req: &Request, inode: u64, new_parent: u64, new_name: &OsStr, reply: ReplyEntry) {
     //    info!("link(inode={}, new_parent={}, new_name={})", inode, new_parent, new_name.to_string_lossy());
@@ -977,4 +1131,242 @@ impl Filesystem for TreeFilesystem {
     //    info!("fallocate(inode={}, offset={}, length={}, mode={})", inode, offset, length, mode);
     //    reply.error(ENOSYS);
     //}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{chunk_data, BlobId, BlobStore, Kind};
+    use std::collections::HashSet;
+
+    #[derive(Debug, PartialEq)]
+    struct Entry {
+        kind: FileType,
+        perm: u16,
+        uid: u32,
+        gid: u32,
+        atime: SystemTime,
+        mtime: SystemTime,
+        ctime: SystemTime,
+        content: Vec<u8>,
+    }
+
+    /// Walk from the root via `contents`, keyed by path built from names.
+    fn dump(fs: &TreeFilesystem) -> BTreeMap<String, Entry> {
+        fn walk(fs: &TreeFilesystem, ino: u64, path: String, out: &mut BTreeMap<String, Entry>) {
+            let node = fs.get_inode(ino).expect("inode in tree");
+            assert_eq!(*node.path(), path, "stored path matches walk path");
+            assert_eq!(node.attrs().ino, ino);
+            let a = node.attrs();
+            let content = match node {
+                Inode::FileInode(f) => f.data.clone(),
+                Inode::LinkInode(l) => l.target_path.clone().into_bytes(),
+                Inode::DirectoryInode(_) => Vec::new(),
+            };
+            out.insert(path.clone(), Entry {
+                kind: a.kind, perm: a.perm, uid: a.uid, gid: a.gid,
+                atime: a.atime, mtime: a.mtime, ctime: a.ctime, content,
+            });
+            if let Inode::DirectoryInode(d) = node {
+                for child in &d.contents {
+                    let c = fs.get_inode(*child).expect("child in tree");
+                    assert_eq!(c.parent(), ino);
+                    let p = Path::new(&path).join(c.name()).to_string_lossy().to_string();
+                    walk(fs, *child, p, out);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(fs, 1, "/".to_string(), &mut out);
+        out
+    }
+
+    fn add_file(fs: &mut TreeFilesystem, parent: u64, name: &str, data: &[u8], mode: u16) -> u64 {
+        let path = Path::new(fs.get_inode(parent).unwrap().path()).join(name).to_string_lossy().to_string();
+        let ino = fs.create_inode(path, FileType::RegularFile, mode, 0, 1000, 1000, parent, String::new()).inode_num();
+        set_file_data(fs, ino, data);
+        ino
+    }
+
+    fn set_file_data(fs: &mut TreeFilesystem, ino: u64, data: &[u8]) {
+        let mut node = fs.get_inode(ino).unwrap().clone();
+        node.set_data(data.to_vec());
+        let mut a = *node.attrs();
+        a.size = data.len() as u64;
+        node.set_attrs(a);
+        fs.set_inode(ino, node);
+    }
+
+    fn add_dir(fs: &mut TreeFilesystem, parent: u64, name: &str) -> u64 {
+        let path = Path::new(fs.get_inode(parent).unwrap().path()).join(name).to_string_lossy().to_string();
+        fs.create_inode(path, FileType::Directory, 0o750, 0, 1000, 1000, parent, String::new()).inode_num()
+    }
+
+    fn add_link(fs: &mut TreeFilesystem, parent: u64, name: &str, target: &str) -> u64 {
+        let path = Path::new(fs.get_inode(parent).unwrap().path()).join(name).to_string_lossy().to_string();
+        fs.create_symlink(path, 0o777, target.len() as u64, 1000, 1000, parent, target.to_string()).inode_num()
+    }
+
+    fn store_of(snap: &crate::store::Snapshot) -> BlobStore {
+        BlobStore { blobs: snap.new_blobs.iter().map(|b| (b.id.clone(), b.bytes.clone())).collect() }
+    }
+
+    fn sample() -> (TreeFilesystem, u64) {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let big: Vec<u8> = (0..20 * 1024).map(|i| (i * 7 % 256) as u8).collect();
+        add_file(&mut fs, 1, "empty", b"", 0o600);
+        let big_ino = add_file(&mut fs, 1, "big", &big, 0o644);
+        add_file(&mut fs, 1, "a.b", b"dots", 0o640);
+        add_file(&mut fs, 1, "Upper", b"UP", 0o644);
+        add_file(&mut fs, 1, "with space", b"sp ace", 0o755);
+        add_file(&mut fs, 1, "üñí", "ünicode".as_bytes(), 0o644);
+        let d1 = add_dir(&mut fs, 1, "d1");
+        let d2 = add_dir(&mut fs, d1, "d2");
+        add_file(&mut fs, d2, "deep", b"deep data", 0o644);
+        add_link(&mut fs, d2, "up", "../x");
+        add_link(&mut fs, 1, "abs", "/etc/passwd");
+        (fs, big_ino)
+    }
+
+    #[test]
+    fn empty_snapshot_then_load_roundtrip() {
+        let mut fs = TreeFilesystem::empty(1234, 5678);
+        assert!(fs.is_dirty());
+        let snap = fs.snapshot(&HashSet::new()).unwrap();
+        assert!(!fs.is_dirty());
+        assert_eq!(snap.new_blobs.len(), 1);
+        assert_eq!(snap.reachable.len(), 1);
+        let root_id = BlobId { kind: Kind::Node, hash: snap.root.clone() };
+        assert!(snap.reachable.contains(&root_id));
+        let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
+        assert!(!loaded.is_dirty());
+        let d = dump(&loaded);
+        assert_eq!(d.len(), 1);
+        let root = &d["/"];
+        assert_eq!(root.kind, FileType::Directory);
+        assert_eq!((root.perm, root.uid, root.gid), (0o755, 1234, 5678));
+        assert_eq!(dump(&fs), d);
+    }
+
+    #[test]
+    fn tree_roundtrip() {
+        let (mut fs, _) = sample();
+        let snap = fs.snapshot(&HashSet::new()).unwrap();
+        let mut loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
+        assert_eq!(dump(&fs), dump(&loaded));
+        assert_eq!(dump(&loaded)["/d1/d2/up"].content, b"../x");
+        assert_eq!(dump(&loaded)["/big"].content.len(), 20 * 1024);
+        // loaded tree snapshots to the same root without new blobs
+        let again = loaded.snapshot(&snap.reachable).unwrap();
+        assert_eq!(again.root, snap.root);
+        assert!(again.new_blobs.is_empty());
+        assert_eq!(again.reachable, snap.reachable);
+        // new inode numbers continue after the highest assigned
+        let max = *loaded.tree.keys().max().unwrap();
+        let n = add_file(&mut loaded, 1, "new", b"n", 0o644);
+        assert_eq!(n, max + 1);
+    }
+
+    #[test]
+    fn unchanged_tree_snapshot_has_no_new_blobs() {
+        let (mut fs, _) = sample();
+        let first = fs.snapshot(&HashSet::new()).unwrap();
+        // every reachable blob is uploaded exactly once
+        let ids: HashSet<BlobId> = first.new_blobs.iter().map(|b| b.id.clone()).collect();
+        assert_eq!(ids.len(), first.new_blobs.len());
+        assert_eq!(ids, first.reachable);
+        let second = fs.snapshot(&first.reachable).unwrap();
+        assert_eq!(second.root, first.root);
+        assert!(second.new_blobs.is_empty());
+        assert_eq!(second.reachable, first.reachable);
+    }
+
+    #[test]
+    fn cached_blobs_missing_from_known_are_reuploaded() {
+        let (mut fs, _) = sample();
+        let first = fs.snapshot(&HashSet::new()).unwrap();
+        let second = fs.snapshot(&HashSet::new()).unwrap();
+        assert_eq!(second.root, first.root);
+        let a: HashSet<BlobId> = first.new_blobs.iter().map(|b| b.id.clone()).collect();
+        let b: HashSet<BlobId> = second.new_blobs.iter().map(|b| b.id.clone()).collect();
+        assert_eq!(a, b);
+        for blob in &second.new_blobs {
+            assert_eq!(crate::store::hash_bytes(&blob.bytes), blob.id.hash);
+        }
+    }
+
+    #[test]
+    fn modifying_one_file_changes_only_its_path() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let d1 = add_dir(&mut fs, 1, "d1");
+        let d2 = add_dir(&mut fs, d1, "d2");
+        let mut data: Vec<u8> = (0..20 * 1024).map(|i| (i % 251) as u8).collect();
+        let f = add_file(&mut fs, d2, "f", &data, 0o644);
+        add_file(&mut fs, d1, "other", b"other", 0o644);
+        add_file(&mut fs, 1, "top", b"top", 0o644);
+        let first = fs.snapshot(&HashSet::new()).unwrap();
+        assert!(!fs.is_dirty());
+
+        data[9000] ^= 0xff; // inside the second chunk
+        set_file_data(&mut fs, f, &data);
+        fs.mark_dirty(f);
+        assert!(fs.is_dirty());
+        let second = fs.snapshot(&first.reachable).unwrap();
+        assert_ne!(second.root, first.root);
+
+        let new_chunk = chunk_data(&data)[1].id.clone();
+        let node_of = |fs: &TreeFilesystem, ino: u64| BlobId { kind: Kind::Node, hash: fs.hash_cache[&ino].clone() };
+        let expected: HashSet<BlobId> = [new_chunk, node_of(&fs, f), node_of(&fs, d2), node_of(&fs, d1), node_of(&fs, 1)]
+            .into_iter().collect();
+        let got: HashSet<BlobId> = second.new_blobs.iter().map(|b| b.id.clone()).collect();
+        assert_eq!(got, expected);
+        assert_eq!(second.new_blobs.len(), 5);
+        // reachable still covers the unchanged blobs
+        for c in chunk_data(&data) {
+            assert!(second.reachable.contains(&c.id));
+        }
+        assert_eq!(second.reachable.len(), first.reachable.len());
+        let mut store = store_of(&first);
+        store.blobs.extend(store_of(&second).blobs);
+        let loaded = TreeFilesystem::from_objects(&second.root, &store).unwrap();
+        assert_eq!(dump(&loaded), dump(&fs));
+    }
+
+    #[test]
+    fn missing_object_fails_load() {
+        let (mut fs, _) = sample();
+        let snap = fs.snapshot(&HashSet::new()).unwrap();
+        let full = store_of(&snap);
+        assert!(TreeFilesystem::from_objects(&"0".repeat(32), &full).is_err());
+        for id in &snap.reachable {
+            let mut s = BlobStore { blobs: full.blobs.clone() };
+            s.blobs.remove(id);
+            assert!(TreeFilesystem::from_objects(&snap.root, &s).is_err(), "missing {:?}", id);
+        }
+        // corrupted bytes are rejected too
+        let mut s = BlobStore { blobs: full.blobs.clone() };
+        let any_chunk = snap.reachable.iter().find(|i| i.kind == Kind::Data).unwrap();
+        s.blobs.insert(any_chunk.clone(), b"AAAA".to_vec());
+        assert!(TreeFilesystem::from_objects(&snap.root, &s).is_err());
+    }
+
+    #[test]
+    fn oversized_dir_snapshot_errors() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        for i in 0..2000 {
+            add_file(&mut fs, 1, &format!("{:040}", i), b"", 0o644);
+        }
+        assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
+    }
+
+    #[test]
+    fn symlink_target_is_literal() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let l = add_link(&mut fs, 1, "l", "../x");
+        match fs.get_inode(l).unwrap() {
+            Inode::LinkInode(li) => assert_eq!(li.target_path, "../x"),
+            _ => panic!("not a link"),
+        }
+        assert_eq!(fs.get_inode(l).unwrap().attrs().size, 4);
+    }
 }
