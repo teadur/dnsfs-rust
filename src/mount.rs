@@ -616,12 +616,29 @@ impl Filesystem for DnsFs {
     }
 }
 
+/// The warning for a read-only mount of `zone` while a recovery file is pending.
+fn pending_recovery_notice(recovery_dir: &Path, zone: &str) -> Option<String> {
+    recovery::pending(recovery_dir, zone).map(|p| {
+        format!(
+            "recovery file {} holds unsaved changes for this zone; it is not applied on a read-only mount \
+             (this mount shows the committed tree); mount read-write to apply it",
+            p.display()
+        )
+    })
+}
+
 /// After `Backend::open`: apply a pending recovery file (writable only, once),
 /// load the tree and run GC. A recovery file that cannot be applied (other
 /// than a conflict) fails the mount and stays in place. On error the caller
 /// should release the lease (`open_and_prepare` does).
 pub fn prepare(backend: &mut Backend, mut root: Hash, mut store: BlobStore, recovery_dir: &Path) -> Result<TreeFilesystem, String> {
     let writable = backend.state == State::Writable;
+    if !writable {
+        if let Some(msg) = pending_recovery_notice(recovery_dir, &backend.zone) {
+            warn!("{msg}");
+            eprintln!("dnsfs: {msg}");
+        }
+    }
     if writable {
         if let Some(path) = recovery::pending(recovery_dir, &backend.zone) {
             match recovery::apply(backend, &path) {
@@ -930,6 +947,28 @@ mod tests {
         assert_eq!(big.len() as u64, MAX_FILE_BYTES);
         assert!(big.starts_with(b"start") && big.ends_with(b"end"));
         assert_eq!(read_file(&ro.tree, &["other"]).unwrap(), b"after the big one");
+    }
+
+    /// A read-only mount leaves a pending recovery file alone (it mounts the
+    /// committed tree) but warns about it, naming the file.
+    #[test]
+    #[ignore]
+    fn read_only_mount_warns_about_pending_recovery_file() {
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = mount(false, false, dir.path());
+        write_file(&mut w.tree, 1, "committed", b"c");
+        flush_now(&mut w).unwrap();
+        write_file(&mut w.tree, 1, "unsaved", b"u");
+        let path = w.save_recovery().unwrap();
+        w.backend.close().unwrap();
+        assert!(pending_recovery_notice(dir.path(), "other.test.").is_none());
+        let notice = pending_recovery_notice(dir.path(), ZONE).expect("notice");
+        assert!(notice.contains(&path.display().to_string()), "{notice}");
+        let ro = mount(true, false, dir.path());
+        assert!(read_file(&ro.tree, &["committed"]).is_some());
+        assert!(read_file(&ro.tree, &["unsaved"]).is_none());
+        assert!(path.exists());
     }
 
     /// Backstop: an object over the size limit (injected through a tree
