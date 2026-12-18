@@ -15,21 +15,14 @@ use dnsfs_rs::dns::{parse_key_file, DnsClient, DnsError, Op, Update};
 use dnsfs_rs::lease::{held_prereq, LockValue};
 use dnsfs_rs::recovery::{self, Applied, RecoveryFile};
 use dnsfs_rs::store::{
-    chunk_data, decode_object, encode_object, parse_record_name, record_name, split_txt, Blob,
-    BlobId, BlobStore, Hash, Kind, Meta, Object, Snapshot,
+    chunk_data, decode_object, encode_object, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore,
+    Hash, Kind, Meta, Object, Snapshot,
 };
 
 const TTL: Duration = Duration::from_secs(60);
 
 fn meta(mode: u16) -> Meta {
-    Meta {
-        mode,
-        uid: 1000,
-        gid: 1000,
-        atime: (1, 0),
-        mtime: (1_700_000_000, 0),
-        ctime: (1, 0),
-    }
+    Meta { mode, uid: 1000, gid: 1000, atime: (1, 0), mtime: (1_700_000_000, 0), ctime: (1, 0) }
 }
 
 /// A tiny tree description: files, symlinks and subdirectories.
@@ -46,28 +39,15 @@ fn encode(t: &T, all: &mut Vec<Blob>) -> Hash {
             let chunks = chunk_data(data);
             let hs = chunks.iter().map(|c| c.id.hash.clone()).collect();
             all.extend(chunks);
-            Object::File {
-                v: 1,
-                meta: meta(0o640),
-                size: data.len() as u64,
-                chunks: hs,
-            }
+            Object::File { v: 1, meta: meta(0o640), size: data.len() as u64, chunks: hs }
         }
-        T::Link(target) => Object::Symlink {
-            v: 1,
-            meta: meta(0o777),
-            target: target.to_string(),
-        },
+        T::Link(target) => Object::Symlink { v: 1, meta: meta(0o777), target: target.to_string() },
         T::Dir(entries) => {
             let mut e = BTreeMap::new();
             for (name, child) in entries {
                 e.insert(name.to_string(), encode(child, all));
             }
-            Object::Dir {
-                v: 1,
-                meta: meta(0o755),
-                entries: e,
-            }
+            Object::Dir { v: 1, meta: meta(0o755), entries: e }
         }
     };
     let b = encode_object(&obj).unwrap();
@@ -82,15 +62,8 @@ fn snap(t: &T, known: &HashSet<BlobId>) -> Snapshot {
     let root = encode(t, &mut all);
     let reachable: HashSet<BlobId> = all.iter().map(|b| b.id.clone()).collect();
     let mut seen = HashSet::new();
-    let new_blobs = all
-        .into_iter()
-        .filter(|b| !known.contains(&b.id) && seen.insert(b.id.clone()))
-        .collect();
-    Snapshot {
-        root,
-        reachable,
-        new_blobs,
-    }
+    let new_blobs = all.into_iter().filter(|b| !known.contains(&b.id) && seen.insert(b.id.clone())).collect();
+    Snapshot { root, reachable, new_blobs }
 }
 
 fn rw(force: bool) -> (Backend, Hash, BlobStore) {
@@ -102,20 +75,11 @@ fn ro() -> (Backend, Hash, BlobStore) {
 }
 
 fn root_in_zone() -> Option<RootValue> {
-    client()
-        .get_txt("_root")
-        .unwrap()
-        .as_ref()
-        .and_then(RootValue::parse)
+    client().get_txt("_root").unwrap().as_ref().and_then(RootValue::parse)
 }
 
 fn blob_ids_in_zone() -> HashSet<BlobId> {
-    client()
-        .axfr()
-        .unwrap()
-        .keys()
-        .filter_map(|n| parse_record_name(n))
-        .collect()
+    client().axfr().unwrap().keys().filter_map(|n| parse_record_name(n)).collect()
 }
 
 #[test]
@@ -131,18 +95,9 @@ fn open_empty_zone_does_mkfs() {
 
     let (mut b, root, store) = rw(false);
     assert_eq!(b.state, State::Writable);
-    assert_eq!(
-        root_in_zone(),
-        Some(RootValue {
-            root: root.clone(),
-            generation: 1
-        })
-    );
+    assert_eq!(root_in_zone(), Some(RootValue { root: root.clone(), generation: 1 }));
     assert_eq!(b.committed, root_in_zone());
-    let id = BlobId {
-        kind: Kind::Node,
-        hash: root.clone(),
-    };
+    let id = BlobId { kind: Kind::Node, hash: root.clone() };
     match decode_object(&store.get(&id).unwrap()).unwrap() {
         Object::Dir { meta, entries, .. } => {
             assert_eq!(meta.mode, 0o755);
@@ -153,10 +108,7 @@ fn open_empty_zone_does_mkfs() {
     assert_eq!(blob_ids_in_zone(), HashSet::from([id.clone()]));
     assert!(b.known.contains(&id));
     // The lease is held while open...
-    assert!(matches!(
-        Backend::open(client(), ZONE, Access::ReadWrite { force: false }, TTL),
-        Err(MountError::Lease(_))
-    ));
+    assert!(matches!(Backend::open(client(), ZONE, Access::ReadWrite { force: false }, TTL), Err(MountError::Lease(_))));
     // ...and a read-only open works alongside.
     let (r, rroot, _) = ro();
     assert_eq!(rroot, root);
@@ -178,13 +130,7 @@ fn commit_then_reopen_sees_tree() {
     ]);
     let s = snap(&tree, &b.known);
     b.commit(&s).unwrap();
-    assert_eq!(
-        b.committed,
-        Some(RootValue {
-            root: s.root.clone(),
-            generation: 2
-        })
-    );
+    assert_eq!(b.committed, Some(RootValue { root: s.root.clone(), generation: 2 }));
     assert!(s.reachable.is_subset(&b.known));
     b.renew_lease().unwrap();
     // Unchanged root: no new generation.
@@ -219,11 +165,7 @@ fn commit_after_foreign_root_change_is_lease_lost() {
     assert!(matches!(a.commit(&ours), Err(CommitError::LeaseLost)));
     assert_eq!(a.state, State::LeaseLost);
     assert_eq!(root_in_zone(), before_root);
-    assert_eq!(
-        blob_ids_in_zone(),
-        before_blobs,
-        "uploads must carry the lease prerequisite"
-    );
+    assert_eq!(blob_ids_in_zone(), before_blobs, "uploads must carry the lease prerequisite");
     assert!(matches!(a.commit(&ours), Err(CommitError::LeaseLost)));
     assert!(matches!(a.gc(&HashSet::new()), Err(CommitError::LeaseLost)));
     assert!(matches!(a.renew_lease(), Err(CommitError::LeaseLost)));
@@ -231,22 +173,13 @@ fn commit_after_foreign_root_change_is_lease_lost() {
 
     // `_root` swapped behind our back while we still hold `_lock`:
     // uploads land, the commit message itself fails, `_root` is untouched.
-    let foreign = RootValue {
-        root: "0123456789abcdef0123456789abcdef".into(),
-        generation: 99,
-    };
+    let foreign = RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 99 };
     client()
         .update(&Update {
             prereqs: vec![],
             ops: vec![
-                Op::DeleteRrset {
-                    name: "_root".into(),
-                },
-                Op::AddTxt {
-                    name: "_root".into(),
-                    value: foreign.to_txt(),
-                    ttl: 0,
-                },
+                Op::DeleteRrset { name: "_root".into() },
+                Op::AddTxt { name: "_root".into(), value: foreign.to_txt(), ttl: 0 },
             ],
         })
         .unwrap();
@@ -266,40 +199,23 @@ fn gc_removes_unreachable_only() {
     c.update(&Update {
         prereqs: vec![],
         ops: vec![
-            Op::AddTxt {
-                name: record_name(&junk.id),
-                value: split_txt(&junk.bytes),
-                ttl: 86400,
-            },
-            Op::AddTxt {
-                name: "readme".into(),
-                value: vec![b"keep me".to_vec()],
-                ttl: 300,
-            },
+            Op::AddTxt { name: record_name(&junk.id), value: split_txt(&junk.bytes), ttl: 86400 },
+            Op::AddTxt { name: "readme".into(), value: vec![b"keep me".to_vec()], ttl: 300 },
         ],
     })
     .unwrap();
 
     let (mut b, root, _) = rw(false);
     assert!(b.known.contains(&junk.id));
-    let empty_root = BlobId {
-        kind: Kind::Node,
-        hash: root,
-    };
+    let empty_root = BlobId { kind: Kind::Node, hash: root };
     // Mount-time GC: the empty root is reachable; the junk goes.
     assert_eq!(b.gc(&HashSet::from([empty_root.clone()])).unwrap(), 1);
     assert!(!b.known.contains(&junk.id));
     assert_eq!(blob_ids_in_zone(), HashSet::from([empty_root.clone()]));
 
-    let s1 = snap(
-        &T::Dir(vec![("a", T::File(b"first")), ("keep", T::File(b"kept"))]),
-        &b.known,
-    );
+    let s1 = snap(&T::Dir(vec![("a", T::File(b"first")), ("keep", T::File(b"kept"))]), &b.known);
     b.commit(&s1).unwrap();
-    let s2 = snap(
-        &T::Dir(vec![("b", T::File(b"second")), ("keep", T::File(b"kept"))]),
-        &b.known,
-    );
+    let s2 = snap(&T::Dir(vec![("b", T::File(b"second")), ("keep", T::File(b"kept"))]), &b.known);
     b.commit(&s2).unwrap();
     let gone: HashSet<BlobId> = b.known.difference(&s2.reachable).cloned().collect();
     // Old root dir, file "a" node and chunk, the initial empty root.
@@ -341,13 +257,7 @@ fn recovery_applies_when_base_matches() {
     assert_eq!(recovery::pending(dir.path(), ZONE), Some(path.clone()));
     match recovery::apply(&mut b, &path).unwrap() {
         Applied::Applied { root, blobs } => {
-            assert_eq!(
-                root,
-                RootValue {
-                    root: s.root.clone(),
-                    generation: 2
-                }
-            );
+            assert_eq!(root, RootValue { root: s.root.clone(), generation: 2 });
             assert_eq!(blobs, s.new_blobs);
         }
         Applied::Conflict(p) => panic!("unexpected conflict {}", p.display()),
@@ -397,10 +307,7 @@ fn extract_writes_files() {
     reset_zone(&client());
     let (mut b, _, _) = rw(false);
     // Part of the tree is already in the zone (committed), the rest only in the file.
-    let base = snap(
-        &T::Dir(vec![("old", T::File(b"already in the zone"))]),
-        &b.known,
-    );
+    let base = snap(&T::Dir(vec![("old", T::File(b"already in the zone"))]), &b.known);
     b.commit(&base).unwrap();
     let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
     let (f, _) = recovery_for(
@@ -408,13 +315,7 @@ fn extract_writes_files() {
         &T::Dir(vec![
             ("old", T::File(b"already in the zone")),
             ("big", T::File(&big)),
-            (
-                "d",
-                T::Dir(vec![
-                    ("inner", T::File(b"inside")),
-                    ("empty", T::Dir(vec![])),
-                ]),
-            ),
+            ("d", T::Dir(vec![("inner", T::File(b"inside")), ("empty", T::Dir(vec![]))])),
             ("ln", T::Link("../nowhere")),
         ]),
     );
@@ -424,30 +325,14 @@ fn extract_writes_files() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("out");
     recovery::extract(&f, &client(), &out).unwrap();
-    assert_eq!(
-        std::fs::read(out.join("old")).unwrap(),
-        b"already in the zone"
-    );
+    assert_eq!(std::fs::read(out.join("old")).unwrap(), b"already in the zone");
     assert_eq!(std::fs::read(out.join("big")).unwrap(), big);
     assert_eq!(std::fs::read(out.join("d/inner")).unwrap(), b"inside");
     assert!(out.join("d/empty").is_dir());
-    assert_eq!(
-        std::fs::read_link(out.join("ln")).unwrap(),
-        std::path::PathBuf::from("../nowhere")
-    );
-    assert_eq!(
-        std::fs::metadata(out.join("big"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o640
-    );
+    assert_eq!(std::fs::read_link(out.join("ln")).unwrap(), std::path::PathBuf::from("../nowhere"));
+    assert_eq!(std::fs::metadata(out.join("big")).unwrap().permissions().mode() & 0o777, 0o640);
     // Non-empty output dir is refused.
-    assert!(matches!(
-        recovery::extract(&f, &client(), &out),
-        Err(MountError::Io(_))
-    ));
+    assert!(matches!(recovery::extract(&f, &client(), &out), Err(MountError::Io(_))));
 }
 
 fn set_root_raw(v: &RootValue) {
@@ -455,14 +340,8 @@ fn set_root_raw(v: &RootValue) {
         .update(&Update {
             prereqs: vec![],
             ops: vec![
-                Op::DeleteRrset {
-                    name: "_root".into(),
-                },
-                Op::AddTxt {
-                    name: "_root".into(),
-                    value: v.to_txt(),
-                    ttl: 0,
-                },
+                Op::DeleteRrset { name: "_root".into() },
+                Op::AddTxt { name: "_root".into(), value: v.to_txt(), ttl: 0 },
             ],
         })
         .unwrap();
@@ -471,18 +350,9 @@ fn set_root_raw(v: &RootValue) {
 fn upload_raw(blobs: &[Blob]) {
     let ops = blobs
         .iter()
-        .map(|b| Op::AddTxt {
-            name: record_name(&b.id),
-            value: split_txt(&b.bytes),
-            ttl: 86400,
-        })
+        .map(|b| Op::AddTxt { name: record_name(&b.id), value: split_txt(&b.bytes), ttl: 86400 })
         .collect();
-    client()
-        .update(&Update {
-            prereqs: vec![],
-            ops,
-        })
-        .unwrap();
+    client().update(&Update { prereqs: vec![], ops }).unwrap();
 }
 
 #[test]
@@ -490,16 +360,10 @@ fn upload_raw(blobs: &[Blob]) {
 fn recovery_after_lease_loss_keeps_uncommitted_uploads() {
     reset_zone(&client());
     let (mut a, root, _) = rw(false);
-    let base = RootValue {
-        root: root.clone(),
-        generation: 1,
-    };
+    let base = RootValue { root: root.clone(), generation: 1 };
     // `_root` moves (same tree, new generation) so A's uploads land but its
     // `_root` swap fails.
-    set_root_raw(&RootValue {
-        root: root.clone(),
-        generation: 5,
-    });
+    set_root_raw(&RootValue { root: root.clone(), generation: 5 });
     let big: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
     let tree = T::Dir(vec![
         ("f", T::File(b"uploaded but never committed")),
@@ -513,14 +377,7 @@ fn recovery_after_lease_loss_keeps_uncommitted_uploads() {
 
     // A forced writer mounts and its mount-time GC deletes A's uploads.
     let (mut b, broot, _) = rw(true);
-    assert_eq!(
-        b.gc(&HashSet::from([BlobId {
-            kind: Kind::Node,
-            hash: broot
-        }]))
-        .unwrap(),
-        ids.len()
-    );
+    assert_eq!(b.gc(&HashSet::from([BlobId { kind: Kind::Node, hash: broot }])).unwrap(), ids.len());
     assert!(blob_ids_in_zone().is_disjoint(&ids));
 
     // After the loss, a snapshot against `known` has no new blobs (they were
@@ -538,10 +395,7 @@ fn recovery_after_lease_loss_keeps_uncommitted_uploads() {
     let back = recovery::read(&path).unwrap();
     let out = dir.path().join("out");
     recovery::extract(&back, &client(), &out).unwrap();
-    assert_eq!(
-        std::fs::read(out.join("f")).unwrap(),
-        b"uploaded but never committed"
-    );
+    assert_eq!(std::fs::read(out.join("f")).unwrap(), b"uploaded but never committed");
     assert_eq!(std::fs::read(out.join("d/g")).unwrap(), big);
     b.close().unwrap();
 }
@@ -557,10 +411,7 @@ fn uncertain_setup(landed: bool) -> (Backend, Snapshot, RootValue) {
         a.known.insert(blob.id.clone());
         a.uncommitted.insert(blob.id.clone(), blob.bytes.clone());
     }
-    let sent = RootValue {
-        root: s1.root.clone(),
-        generation: 2,
-    };
+    let sent = RootValue { root: s1.root.clone(), generation: 2 };
     if landed {
         set_root_raw(&sent);
     }
@@ -574,38 +425,18 @@ fn uncertain_setup(landed: bool) -> (Backend, Snapshot, RootValue) {
 fn uncertain_commit_that_landed_is_adopted() {
     let (mut a, s1, sent) = uncertain_setup(true);
     let before = blob_ids_in_zone();
-    assert_eq!(
-        a.gc(&HashSet::new()).unwrap(),
-        0,
-        "GC waits until the commit is settled"
-    );
+    assert_eq!(a.gc(&HashSet::new()).unwrap(), 0, "GC waits until the commit is settled");
     assert_eq!(blob_ids_in_zone(), before);
-    let s2 = snap(
-        &T::Dir(vec![
-            ("one", T::File(b"first")),
-            ("two", T::File(b"second")),
-        ]),
-        &a.known,
-    );
+    let s2 = snap(&T::Dir(vec![("one", T::File(b"first")), ("two", T::File(b"second"))]), &a.known);
     a.commit(&s2).unwrap();
-    assert_eq!(
-        root_in_zone(),
-        Some(RootValue {
-            root: s2.root.clone(),
-            generation: 3
-        })
-    );
+    assert_eq!(root_in_zone(), Some(RootValue { root: s2.root.clone(), generation: 3 }));
     assert_eq!(a.committed, root_in_zone());
     assert!(a.unconfirmed.is_empty());
     assert!(a.uncommitted.is_empty());
     assert_eq!(a.state, State::Writable);
     assert_ne!(sent.root, s2.root);
     // Unchanged file "one" was not re-uploaded: it was in `known`.
-    assert!(s1
-        .new_blobs
-        .iter()
-        .filter(|b| b.id.hash != s1.root)
-        .all(|b| !s2.new_blobs.contains(b)));
+    assert!(s1.new_blobs.iter().filter(|b| b.id.hash != s1.root).all(|b| !s2.new_blobs.contains(b)));
     a.close().unwrap();
 }
 
@@ -615,13 +446,7 @@ fn uncertain_commit_that_did_not_land_is_dropped() {
     let (mut a, _, _) = uncertain_setup(false);
     let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
     a.commit(&s2).unwrap();
-    assert_eq!(
-        root_in_zone(),
-        Some(RootValue {
-            root: s2.root.clone(),
-            generation: 2
-        })
-    );
+    assert_eq!(root_in_zone(), Some(RootValue { root: s2.root.clone(), generation: 2 }));
     assert!(a.unconfirmed.is_empty());
     a.close().unwrap();
 }
@@ -630,10 +455,7 @@ fn uncertain_commit_that_did_not_land_is_dropped() {
 #[ignore]
 fn uncertain_commit_with_foreign_root_is_lease_lost() {
     let (mut a, _, _) = uncertain_setup(false);
-    let foreign = RootValue {
-        root: "0123456789abcdef0123456789abcdef".into(),
-        generation: 7,
-    };
+    let foreign = RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 7 };
     set_root_raw(&foreign);
     let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
     assert!(matches!(a.commit(&s2), Err(CommitError::LeaseLost)));
@@ -648,25 +470,15 @@ fn set_lock_raw(v: &LockValue) {
         .update(&Update {
             prereqs: vec![],
             ops: vec![
-                Op::DeleteRrset {
-                    name: "_lock".into(),
-                },
-                Op::AddTxt {
-                    name: "_lock".into(),
-                    value: v.to_txt(),
-                    ttl: 0,
-                },
+                Op::DeleteRrset { name: "_lock".into() },
+                Op::AddTxt { name: "_lock".into(), value: v.to_txt(), ttl: 0 },
             ],
         })
         .unwrap();
 }
 
 fn lock_in_zone() -> Option<LockValue> {
-    client()
-        .get_txt("_lock")
-        .unwrap()
-        .as_ref()
-        .and_then(LockValue::parse)
+    client().get_txt("_lock").unwrap().as_ref().and_then(LockValue::parse)
 }
 
 /// A renewal of ours that the server applied after we gave up on it leaves
@@ -679,10 +491,7 @@ fn late_applied_renewal_is_adopted() {
     let (mut a, _, _) = rw(false);
     let late = |a: &Backend, extra: u64| {
         let held = a.lease.clone().unwrap();
-        let v = LockValue {
-            holder: held.holder,
-            expires: held.expires + extra,
-        };
+        let v = LockValue { holder: held.holder, expires: held.expires + extra };
         set_lock_raw(&v);
         v
     };
@@ -704,10 +513,7 @@ fn late_applied_renewal_is_adopted() {
     assert_eq!(a.lease.as_ref(), Some(&v), "the root update adopts it too");
     assert_eq!(root_in_zone().unwrap().root, s2.root);
     let v = late(&a, 300);
-    assert!(
-        a.gc(&s2.reachable).unwrap() > 0,
-        "GC adopts it and deletes the old tree"
-    );
+    assert!(a.gc(&s2.reachable).unwrap() > 0, "GC adopts it and deletes the old tree");
     assert_eq!(a.lease.as_ref(), Some(&v));
 
     late(&a, 400);
@@ -725,10 +531,7 @@ fn late_applied_renewal_is_adopted() {
 fn foreign_lock_is_still_lease_lost() {
     reset_zone(&client());
     let (mut a, _, _) = rw(false);
-    set_lock_raw(&LockValue {
-        holder: "other:1:00".into(),
-        expires: a.lease.as_ref().unwrap().expires,
-    });
+    set_lock_raw(&LockValue { holder: "other:1:00".into(), expires: a.lease.as_ref().unwrap().expires });
     let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
     assert!(matches!(a.commit(&s1), Err(CommitError::LeaseLost)));
     assert_eq!(a.state, State::LeaseLost);
@@ -739,10 +542,7 @@ fn foreign_lock_is_still_lease_lost() {
 /// Every blob reachable from `root`, looked up in `store` (panics if one is missing).
 fn reachable_from(root: &Hash, store: &BlobStore) -> HashSet<BlobId> {
     let mut out = HashSet::new();
-    let mut todo = vec![BlobId {
-        kind: Kind::Node,
-        hash: root.clone(),
-    }];
+    let mut todo = vec![BlobId { kind: Kind::Node, hash: root.clone() }];
     while let Some(id) = todo.pop() {
         if !out.insert(id.clone()) {
             continue;
@@ -752,14 +552,10 @@ fn reachable_from(root: &Hash, store: &BlobStore) -> HashSet<BlobId> {
             continue;
         }
         match decode_object(&store.get(&id).unwrap_or_else(|e| panic!("{e}"))).unwrap() {
-            Object::Dir { entries, .. } => todo.extend(entries.into_values().map(|hash| BlobId {
-                kind: Kind::Node,
-                hash,
-            })),
-            Object::File { chunks, .. } => todo.extend(chunks.into_iter().map(|hash| BlobId {
-                kind: Kind::Data,
-                hash,
-            })),
+            Object::Dir { entries, .. } => {
+                todo.extend(entries.into_values().map(|hash| BlobId { kind: Kind::Node, hash }))
+            }
+            Object::File { chunks, .. } => todo.extend(chunks.into_iter().map(|hash| BlobId { kind: Kind::Data, hash })),
             Object::Symlink { .. } => {}
         }
     }
@@ -773,9 +569,7 @@ fn zone_store() -> BlobStore {
             .axfr()
             .unwrap()
             .into_iter()
-            .filter_map(|(n, txt)| {
-                parse_record_name(&n).map(|id| (id, dnsfs_rs::store::join_txt(&txt)))
-            })
+            .filter_map(|(n, txt)| parse_record_name(&n).map(|id| (id, dnsfs_rs::store::join_txt(&txt))))
             .collect(),
     }
 }
@@ -793,24 +587,15 @@ fn open_racing_a_live_writer_does_not_gc_its_commit() {
     a.commit(&snap(&t1, &a.known)).unwrap();
     // A uploads the objects of its next tree; they are in the zone (and in
     // any listing B makes) but not committed yet.
-    let t2 = T::Dir(vec![
-        ("one", T::File(b"first commit")),
-        ("two", T::File(b"second commit, racing B")),
-    ]);
+    let t2 = T::Dir(vec![("one", T::File(b"first commit")), ("two", T::File(b"second commit, racing B"))]);
     let s2 = snap(&t2, &a.known);
     upload_raw(&s2.new_blobs);
 
     // B takes over by force (same as after A's lease expired by the clock).
-    let (mut b, broot, bstore) = Backend::open_with_hook(
-        client(),
-        ZONE,
-        Access::ReadWrite { force: true },
-        TTL,
-        || {
-            // A's commit of t2 lands while B is opening: `_lock` is still A's.
-            a.commit(&s2).unwrap();
-        },
-    )
+    let (mut b, broot, bstore) = Backend::open_with_hook(client(), ZONE, Access::ReadWrite { force: true }, TTL, || {
+        // A's commit of t2 lands while B is opening: `_lock` is still A's.
+        a.commit(&s2).unwrap();
+    })
     .expect("open read-write");
     assert_eq!(b.committed, root_in_zone(), "B sees the newest commit");
     assert_eq!(broot, s2.root);
@@ -821,10 +606,7 @@ fn open_racing_a_live_writer_does_not_gc_its_commit() {
     assert_eq!(committed.root, s2.root);
     reachable_from(&committed.root, &zone_store());
     // A can no longer write.
-    assert!(matches!(
-        a.commit(&snap(&t1, &a.known)),
-        Err(CommitError::LeaseLost)
-    ));
+    assert!(matches!(a.commit(&snap(&t1, &a.known)), Err(CommitError::LeaseLost)));
     b.close().unwrap();
 }
 

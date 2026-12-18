@@ -16,18 +16,11 @@ fn txt(parts: &[&str]) -> Txt {
 }
 
 fn add(name: &str, value: Txt, ttl: u32) -> Op {
-    Op::AddTxt {
-        name: name.into(),
-        value,
-        ttl,
-    }
+    Op::AddTxt { name: name.into(), value, ttl }
 }
 
 fn ops(ops: Vec<Op>) -> Update {
-    Update {
-        prereqs: vec![],
-        ops,
-    }
+    Update { prereqs: vec![], ops }
 }
 
 #[test]
@@ -51,24 +44,15 @@ fn add_then_axfr_sees_record() {
     assert!(!z.contains_key("@") && !z.contains_key("ns"));
 
     assert_eq!(c.get_txt("hello").unwrap(), Some(v));
-    assert_eq!(
-        c.get_txt("HELLO").unwrap(),
-        Some(txt(&["dnsfs1", "abc", "42"]))
-    );
+    assert_eq!(c.get_txt("HELLO").unwrap(), Some(txt(&["dnsfs1", "abc", "42"])));
     assert_eq!(c.get_txt("empty").unwrap(), Some(Txt::new()));
     assert_eq!(c.get_txt("nope").unwrap(), None);
     assert_eq!(c.get_txt("ns").unwrap(), None); // name exists, no TXT
 
-    c.update(&ops(vec![Op::DeleteRrset {
-        name: "hello".into(),
-    }]))
-    .unwrap();
+    c.update(&ops(vec![Op::DeleteRrset { name: "hello".into() }])).unwrap();
     assert!(!c.axfr().unwrap().contains_key("hello"));
 
-    assert!(matches!(
-        c.update(&ops(vec![add("bad name", txt(&["x"]), 0)])),
-        Err(DnsError::Proto(_))
-    ));
+    assert!(matches!(c.update(&ops(vec![add("bad name", txt(&["x"]), 0)])), Err(DnsError::Proto(_))));
 }
 
 #[test]
@@ -78,15 +62,11 @@ fn prereq_absent_fails_when_present() {
     reset_zone(&c);
     let lock = txt(&["dnsfs1", "host:1:ab", "100"]);
     let take = |value: Txt| Update {
-        prereqs: vec![Prereq::Absent {
-            name: "_lock".into(),
-        }],
+        prereqs: vec![Prereq::Absent { name: "_lock".into() }],
         ops: vec![add("_lock", value, 0)],
     };
     c.update(&take(lock.clone())).unwrap();
-    let e = c
-        .update(&take(txt(&["dnsfs1", "other:2:cd", "200"])))
-        .unwrap_err();
+    let e = c.update(&take(txt(&["dnsfs1", "other:2:cd", "200"]))).unwrap_err();
     assert!(matches!(e, DnsError::PrereqFailed), "{e:?}");
     assert_eq!(c.get_txt("_lock").unwrap(), Some(lock));
 }
@@ -101,16 +81,8 @@ fn txt_equals_prereq_swap() {
     let v3 = txt(&["dnsfs1", "cccc", "3"]);
     c.update(&ops(vec![add("_root", v1.clone(), 0)])).unwrap();
     let swap = |from: &Txt, to: &Txt| Update {
-        prereqs: vec![Prereq::TxtEquals {
-            name: "_root".into(),
-            value: from.clone(),
-        }],
-        ops: vec![
-            Op::DeleteRrset {
-                name: "_root".into(),
-            },
-            add("_root", to.clone(), 0),
-        ],
+        prereqs: vec![Prereq::TxtEquals { name: "_root".into(), value: from.clone() }],
+        ops: vec![Op::DeleteRrset { name: "_root".into() }, add("_root", to.clone(), 0)],
     };
     c.update(&swap(&v1, &v2)).unwrap();
     assert_eq!(c.get_txt("_root").unwrap(), Some(v2.clone()));
@@ -122,10 +94,7 @@ fn txt_equals_prereq_swap() {
     // TxtEquals on a missing RRset fails too.
     let e = c
         .update(&Update {
-            prereqs: vec![Prereq::TxtEquals {
-                name: "_nothing".into(),
-                value: v1.clone(),
-            }],
+            prereqs: vec![Prereq::TxtEquals { name: "_nothing".into(), value: v1.clone() }],
             ops: vec![add("_x", v1, 0)],
         })
         .unwrap_err();
@@ -144,16 +113,12 @@ fn wrong_key_errors_cleanly() {
     for (text, want) in [(wrong_secret, "BADSIG"), (unknown_name.as_str(), "BADKEY")] {
         let bad = DnsClient::new(SERVER, ZONE, parse_key_file(text).unwrap()).unwrap();
         for e in [
-            bad.update(&ops(vec![add("x", txt(&["y"]), 0)]))
-                .unwrap_err(),
+            bad.update(&ops(vec![add("x", txt(&["y"]), 0)])).unwrap_err(),
             bad.axfr().unwrap_err(),
             bad.get_txt("x").unwrap_err(),
         ] {
             assert!(
-                matches!(
-                    e,
-                    DnsError::Rcode(ResponseCode::NotAuth) | DnsError::Tsig(_)
-                ),
+                matches!(e, DnsError::Rcode(ResponseCode::NotAuth) | DnsError::Tsig(_)),
                 "{e:?}"
             );
             let msg = e.to_string();
@@ -172,24 +137,16 @@ fn large_object_64k_roundtrip() {
     reset_zone(&c);
     // 65000 stored bytes of varied ASCII (like base64 chunk text).
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let data: Vec<u8> = (0..65000u32)
-        .map(|i| alphabet[(i.wrapping_mul(2654435761) >> 7) as usize % 64])
-        .collect();
+    let data: Vec<u8> = (0..65000u32).map(|i| alphabet[(i.wrapping_mul(2654435761) >> 7) as usize % 64]).collect();
     let name = "0123456789abcdef0123456789abcdef.d";
-    c.update(&ops(vec![add(name, split_txt(&data), 86400)]))
-        .unwrap();
+    c.update(&ops(vec![add(name, split_txt(&data), 86400)])).unwrap();
 
     let z = c.axfr().unwrap();
     assert_eq!(join_txt(&z[name]), data);
     assert_eq!(join_txt(&c.get_txt(name).unwrap().unwrap()), data);
 
     // Two of them in one zone transfer (forces a multi-message AXFR).
-    c.update(&ops(vec![add(
-        "fedcba9876543210fedcba9876543210.d",
-        split_txt(&data),
-        86400,
-    )]))
-    .unwrap();
+    c.update(&ops(vec![add("fedcba9876543210fedcba9876543210.d", split_txt(&data), 86400)])).unwrap();
     let z = c.axfr().unwrap();
     assert_eq!(z.len(), 2);
     assert!(z.values().all(|v| join_txt(v) == data));

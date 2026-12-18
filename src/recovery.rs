@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{Backend, CommitError, MountError, RootValue, State};
 use crate::dns::DnsClient;
 use crate::store::{
-    decode_chunk, decode_object, hash_bytes, join_txt, record_name, Blob, BlobId, Hash, Kind,
-    Object, Snapshot, StoreError, MAX_OBJECT_BYTES,
+    decode_chunk, decode_object, hash_bytes, join_txt, record_name, Blob, BlobId, Hash, Kind, Object, Snapshot,
+    StoreError, MAX_OBJECT_BYTES,
 };
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -38,12 +38,7 @@ pub struct RecoveryFile {
 
 impl RecoveryFile {
     /// Build from encoded blobs; non-UTF-8 bytes (never produced by `store`) are an error.
-    pub fn new(
-        zone: &str,
-        base_root: Option<RootValue>,
-        new_root: Hash,
-        blobs: &[Blob],
-    ) -> io::Result<Self> {
+    pub fn new(zone: &str, base_root: Option<RootValue>, new_root: Hash, blobs: &[Blob]) -> io::Result<Self> {
         let blobs = blobs
             .iter()
             .map(|b| {
@@ -52,12 +47,7 @@ impl RecoveryFile {
                     .map_err(|_| invalid(format!("object {} is not UTF-8", record_name(&b.id))))
             })
             .collect::<io::Result<_>>()?;
-        Ok(RecoveryFile {
-            zone: zone.to_string(),
-            base_root,
-            new_root,
-            blobs,
-        })
+        Ok(RecoveryFile { zone: zone.to_string(), base_root, new_root, blobs })
     }
 
     /// The objects as blobs, each checked against its hash.
@@ -66,15 +56,9 @@ impl RecoveryFile {
             .iter()
             .map(|(id, s)| {
                 if hash_bytes(s.as_bytes()) != id.hash {
-                    return Err(invalid(format!(
-                        "object {} does not match its hash",
-                        record_name(id)
-                    )));
+                    return Err(invalid(format!("object {} does not match its hash", record_name(id))));
                 }
-                Ok(Blob {
-                    id: id.clone(),
-                    bytes: s.clone().into_bytes(),
-                })
+                Ok(Blob { id: id.clone(), bytes: s.clone().into_bytes() })
             })
             .collect()
     }
@@ -93,10 +77,7 @@ fn invalid(msg: String) -> io::Error {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// `$XDG_STATE_HOME/dnsfs`, else `$HOME/.local/state/dnsfs`.
@@ -111,20 +92,13 @@ pub fn recovery_dir() -> PathBuf {
 /// `<zone-without-trailing-dot>.recovery` ('/' cannot occur in a zone name
 /// but is replaced anyway so the name stays inside the directory).
 fn base_name(zone: &str) -> String {
-    format!(
-        "{}.recovery",
-        zone.trim_end_matches('.')
-            .to_ascii_lowercase()
-            .replace('/', "_")
-    )
+    format!("{}.recovery", zone.trim_end_matches('.').to_ascii_lowercase().replace('/', "_"))
 }
 
 /// True if `link(2)` failed because the filesystem cannot hard-link here.
 fn link_unsupported(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EPERM | libc::EOPNOTSUPP | libc::EXDEV | libc::EMLINK)
-    ) || (libc::ENOTSUP != libc::EOPNOTSUPP && e.raw_os_error() == Some(libc::ENOTSUP))
+    matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::EXDEV | libc::EMLINK))
+        || (libc::ENOTSUP != libc::EOPNOTSUPP && e.raw_os_error() == Some(libc::ENOTSUP))
 }
 
 /// Place `src` (whose content is `bytes`) at the first free name produced by
@@ -146,21 +120,13 @@ fn place_unique(
                 Ok(()) => return Ok(to),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) if link_unsupported(&e) => {
-                    warn!(
-                        "hard link to {} failed ({e}); writing it directly",
-                        to.display()
-                    );
+                    warn!("hard link to {} failed ({e}); writing it directly", to.display());
                     use_link = false;
                 }
                 Err(e) => return Err(e),
             }
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&to)
-        {
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&to) {
             Ok(mut file) => {
                 let r = file.write_all(bytes).and_then(|()| file.sync_all());
                 if let Err(e) = r {
@@ -173,10 +139,7 @@ fn place_unique(
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no free recovery file name",
-    ))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free recovery file name"))
 }
 
 fn hard_link(src: &Path, to: &Path) -> io::Result<()> {
@@ -196,33 +159,16 @@ fn candidate(base: &str, sep: &str, ts: u64, plain: bool, n: u32) -> String {
 
 /// Write `f` atomically with mode 0600 into `dir` (created 0700 if missing).
 pub fn write(dir: &Path, f: &RecoveryFile) -> io::Result<PathBuf> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let json = serde_json::to_vec(f).map_err(io::Error::other)?;
     let base = base_name(&f.zone);
-    let tmp = dir.join(format!(
-        ".{base}.tmp-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let tmp = dir.join(format!(".{base}.tmp-{}-{:016x}", std::process::id(), rand::random::<u64>()));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         file.write_all(&json)?;
         file.sync_all()?;
         let ts = unix_now();
-        let to = place_unique(
-            &tmp,
-            &json,
-            dir,
-            |n| candidate(&base, ".", ts, true, n),
-            hard_link,
-        )?;
+        let to = place_unique(&tmp, &json, dir, |n| candidate(&base, ".", ts, true, n), hard_link)?;
         if let Ok(d) = File::open(dir) {
             let _ = d.sync_all();
         }
@@ -233,8 +179,7 @@ pub fn write(dir: &Path, f: &RecoveryFile) -> io::Result<PathBuf> {
 }
 
 pub fn read(path: &Path) -> io::Result<RecoveryFile> {
-    serde_json::from_slice(&fs::read(path)?)
-        .map_err(|e| invalid(format!("{}: {e}", path.display())))
+    serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(format!("{}: {e}", path.display())))
 }
 
 /// The recovery file to apply next for `zone`: the plain one if present,
@@ -249,13 +194,9 @@ pub fn pending(dir: &Path, zone: &str) -> Option<PathBuf> {
     let mut best: Option<((u64, u64), PathBuf)> = None;
     for e in fs::read_dir(dir).ok()?.flatten() {
         let name = e.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
-            continue;
-        };
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
         let (ts, n) = rest.split_once('-').unwrap_or((rest, "0"));
-        let (Ok(ts), Ok(n)) = (ts.parse::<u64>(), n.parse::<u64>()) else {
-            continue;
-        };
+        let (Ok(ts), Ok(n)) = (ts.parse::<u64>(), n.parse::<u64>()) else { continue };
         if !e.path().is_file() {
             continue;
         }
@@ -272,40 +213,19 @@ pub fn pending(dir: &Path, zone: &str) -> Option<PathBuf> {
 fn check_complete(root: &Hash, blobs: &[Blob], known: &HashSet<BlobId>) -> io::Result<()> {
     let have: HashMap<&BlobId, &Blob> = blobs.iter().map(|b| (&b.id, b)).collect();
     let present = |id: &BlobId| have.contains_key(id) || known.contains(id);
-    let root_id = BlobId {
-        kind: Kind::Node,
-        hash: root.clone(),
-    };
+    let root_id = BlobId { kind: Kind::Node, hash: root.clone() };
     if !present(&root_id) {
-        return Err(invalid(format!(
-            "recovery root object {} is missing",
-            record_name(&root_id)
-        )));
+        return Err(invalid(format!("recovery root object {} is missing", record_name(&root_id))));
     }
     for b in blobs.iter().filter(|b| b.id.kind == Kind::Node) {
         let obj = decode_object(b).map_err(|e| invalid(e.to_string()))?;
         let children: Vec<BlobId> = match obj {
-            Object::Dir { entries, .. } => entries
-                .into_values()
-                .map(|hash| BlobId {
-                    kind: Kind::Node,
-                    hash,
-                })
-                .collect(),
-            Object::File { chunks, .. } => chunks
-                .into_iter()
-                .map(|hash| BlobId {
-                    kind: Kind::Data,
-                    hash,
-                })
-                .collect(),
+            Object::Dir { entries, .. } => entries.into_values().map(|hash| BlobId { kind: Kind::Node, hash }).collect(),
+            Object::File { chunks, .. } => chunks.into_iter().map(|hash| BlobId { kind: Kind::Data, hash }).collect(),
             Object::Symlink { .. } => vec![],
         };
         if let Some(m) = children.iter().find(|c| !present(c)) {
-            return Err(invalid(format!(
-                "recovery object {} is missing",
-                record_name(m)
-            )));
+            return Err(invalid(format!("recovery object {} is missing", record_name(m))));
         }
     }
     Ok(())
@@ -321,16 +241,9 @@ pub fn apply(b: &mut Backend, path: &Path) -> Result<Applied, CommitError> {
         _ => return Err(CommitError::ReadOnly),
     }
     let raw = fs::read(path)?;
-    let f: RecoveryFile =
-        serde_json::from_slice(&raw).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    let f: RecoveryFile = serde_json::from_slice(&raw).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     if base_name(&f.zone) != base_name(&b.zone) {
-        return Err(invalid(format!(
-            "{} is for zone {}, not {}",
-            path.display(),
-            f.zone,
-            b.zone
-        ))
-        .into());
+        return Err(invalid(format!("{} is for zone {}, not {}", path.display(), f.zone, b.zone)).into());
     }
     let blobs = f.to_blobs()?;
 
@@ -339,21 +252,11 @@ pub fn apply(b: &mut Backend, path: &Path) -> Result<Applied, CommitError> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let base = base_name(&f.zone);
         let ts = unix_now();
-        let to = place_unique(
-            path,
-            &raw,
-            dir,
-            |n| candidate(&base, ".conflict-", ts, false, n),
-            hard_link,
-        )?;
+        let to = place_unique(path, &raw, dir, |n| candidate(&base, ".conflict-", ts, false, n), hard_link)?;
         if let Err(e) = fs::remove_file(path) {
             // The conflict copy exists; the original stays behind and will be
             // reported as pending again (callers must not loop on it).
-            warn!(
-                "removing {} after keeping it as {}: {e}",
-                path.display(),
-                to.display()
-            );
+            warn!("removing {} after keeping it as {}: {e}", path.display(), to.display());
         }
         warn!(
             "zone {} changed since recovery file {} was written; not applied, kept as {}",
@@ -365,10 +268,7 @@ pub fn apply(b: &mut Backend, path: &Path) -> Result<Applied, CommitError> {
     }
     if already {
         // An earlier commit with an unknown outcome did land.
-        info!(
-            "recovery file {}: its root is already committed",
-            path.display()
-        );
+        info!("recovery file {}: its root is already committed", path.display());
     } else {
         if let Some(big) = blobs.iter().find(|b| b.bytes.len() > MAX_OBJECT_BYTES) {
             return Err(invalid(format!(
@@ -418,26 +318,17 @@ struct Extractor<'a> {
 impl Extractor<'_> {
     fn get(&self, id: BlobId) -> Result<Blob, MountError> {
         if let Some(bytes) = self.have.get(&id) {
-            return Ok(Blob {
-                id,
-                bytes: bytes.clone(),
-            });
+            return Ok(Blob { id, bytes: bytes.clone() });
         }
         match self.client.get_txt(&record_name(&id))? {
-            Some(t) => Ok(Blob {
-                id,
-                bytes: join_txt(&t),
-            }),
+            Some(t) => Ok(Blob { id, bytes: join_txt(&t) }),
             None => Err(StoreError::Missing(id).into()),
         }
     }
 
     /// Write node `hash` at `path` (which must not exist, except the root dir).
     fn node(&self, hash: &Hash, path: &Path, is_root: bool) -> Result<(), MountError> {
-        let obj = decode_object(&self.get(BlobId {
-            kind: Kind::Node,
-            hash: hash.clone(),
-        })?)?;
+        let obj = decode_object(&self.get(BlobId { kind: Kind::Node, hash: hash.clone() })?)?;
         match obj {
             Object::Dir { meta, entries, .. } => {
                 if !is_root {
@@ -445,41 +336,23 @@ impl Extractor<'_> {
                 }
                 for (name, child) in &entries {
                     if !valid_name(name) {
-                        return Err(StoreError::Decode(format!(
-                            "dir {hash}: invalid entry name {name:?}"
-                        ))
-                        .into());
+                        return Err(StoreError::Decode(format!("dir {hash}: invalid entry name {name:?}")).into());
                     }
                     self.node(child, &path.join(name), false)?;
                 }
                 // Permissions last, so a read-only dir could still be filled.
-                fs::set_permissions(
-                    path,
-                    fs::Permissions::from_mode(u32::from(meta.mode) & 0o777),
-                )?;
+                fs::set_permissions(path, fs::Permissions::from_mode(u32::from(meta.mode) & 0o777))?;
             }
-            Object::File {
-                meta, size, chunks, ..
-            } => {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(path)?;
+            Object::File { meta, size, chunks, .. } => {
+                let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
                 let mut written = 0u64;
                 for c in chunks {
-                    let data = decode_chunk(&self.get(BlobId {
-                        kind: Kind::Data,
-                        hash: c,
-                    })?)?;
+                    let data = decode_chunk(&self.get(BlobId { kind: Kind::Data, hash: c })?)?;
                     file.write_all(&data)?;
                     written += data.len() as u64;
                 }
                 if written != size {
-                    return Err(StoreError::Decode(format!(
-                        "file {hash}: size {size} but chunks hold {written}"
-                    ))
-                    .into());
+                    return Err(StoreError::Decode(format!("file {hash}: size {size} but chunks hold {written}")).into());
                 }
                 file.set_modified(to_time(meta.mtime)?)?;
                 file.set_permissions(fs::Permissions::from_mode(u32::from(meta.mode) & 0o777))?;
@@ -497,11 +370,7 @@ pub fn extract(f: &RecoveryFile, client: &DnsClient, out: &Path) -> Result<(), M
     match fs::read_dir(out) {
         Ok(mut it) => {
             if it.next().is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} is not empty", out.display()),
-                )
-                .into());
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not empty", out.display())).into());
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(out)?,
@@ -521,10 +390,7 @@ mod tests {
         let b = chunk_data(b"hello").remove(0);
         RecoveryFile {
             zone: "fs.test.".into(),
-            base_root: Some(RootValue {
-                root: "0123456789abcdef0123456789abcdef".into(),
-                generation: 7,
-            }),
+            base_root: Some(RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 7 }),
             new_root: b.id.hash.clone(),
             blobs: vec![(b.id.clone(), String::from_utf8(b.bytes).unwrap())],
         }
@@ -541,35 +407,11 @@ mod tests {
         // Never contacted: every object is in the file.
         let client = DnsClient::new("127.0.0.1:9", "fs.test.", key).unwrap();
         for t in [(i64::MAX, 2_000_000_000), (i64::MAX, u32::MAX)] {
-            let meta = Meta {
-                mode: 0o644,
-                uid: 1,
-                gid: 1,
-                atime: (0, 0),
-                mtime: t,
-                ctime: (0, 0),
-            };
-            let file = encode_object(&Object::File {
-                v: 1,
-                meta: meta.clone(),
-                size: 0,
-                chunks: vec![],
-            })
-            .unwrap();
-            let entries = [("f".to_string(), file.id.hash.clone())]
-                .into_iter()
-                .collect();
-            let root = encode_object(&Object::Dir {
-                v: 1,
-                meta: Meta {
-                    mode: 0o755,
-                    ..meta
-                },
-                entries,
-            })
-            .unwrap();
-            let f =
-                RecoveryFile::new("fs.test.", None, root.id.hash.clone(), &[file, root]).unwrap();
+            let meta = Meta { mode: 0o644, uid: 1, gid: 1, atime: (0, 0), mtime: t, ctime: (0, 0) };
+            let file = encode_object(&Object::File { v: 1, meta: meta.clone(), size: 0, chunks: vec![] }).unwrap();
+            let entries = [("f".to_string(), file.id.hash.clone())].into_iter().collect();
+            let root = encode_object(&Object::Dir { v: 1, meta: Meta { mode: 0o755, ..meta }, entries }).unwrap();
+            let f = RecoveryFile::new("fs.test.", None, root.id.hash.clone(), &[file, root]).unwrap();
             let tmp = tempfile::tempdir().unwrap();
             match extract(&f, &client, &tmp.path().join("out")) {
                 Err(MountError::Store(StoreError::Decode(m))) => assert!(m.contains("time"), "{m}"),
@@ -585,18 +427,12 @@ mod tests {
         let dir = tmp.path().join("state/dnsfs");
         let p = write(&dir, &sample()).unwrap();
         assert_eq!(p, dir.join("fs.test.recovery"));
-        assert_eq!(
-            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         let back: RecoveryFile = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(back, sample());
         assert_eq!(back.blobs[0].0.kind, Kind::Data);
         // No temp files left behind.
-        let names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, vec![std::ffi::OsString::from("fs.test.recovery")]);
         assert_eq!(pending(&dir, "fs.test."), Some(p.clone()));
         assert_eq!(pending(&dir, "fs.test"), Some(p));
@@ -612,13 +448,8 @@ mod tests {
         let second = write(tmp.path(), &f2).unwrap();
         assert_ne!(first, second);
         let name = second.file_name().unwrap().to_str().unwrap().to_string();
-        let ts = name
-            .strip_prefix("fs.test.recovery.")
-            .expect("suffixed name");
-        assert!(
-            ts.split('-').next().unwrap().parse::<u64>().is_ok(),
-            "{name}"
-        );
+        let ts = name.strip_prefix("fs.test.recovery.").expect("suffixed name");
+        assert!(ts.split('-').next().unwrap().parse::<u64>().is_ok(), "{name}");
         let back: RecoveryFile = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
         assert_eq!(back, sample());
         let third = write(tmp.path(), &f2).unwrap();
@@ -635,32 +466,15 @@ mod tests {
         let src = tmp.path().join("src");
         std::fs::write(&src, b"content").unwrap();
         std::fs::write(tmp.path().join("taken"), b"old").unwrap();
-        let no_links = |_: &Path, _: &Path| -> io::Result<()> {
-            Err(io::Error::from_raw_os_error(libc::EPERM))
-        };
+        let no_links = |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EPERM)) };
         let names = ["taken", "free"];
-        let p = place_unique(
-            &src,
-            b"content",
-            tmp.path(),
-            |n| names[n as usize].to_string(),
-            no_links,
-        )
-        .unwrap();
+        let p = place_unique(&src, b"content", tmp.path(), |n| names[n as usize].to_string(), no_links).unwrap();
         assert_eq!(p, tmp.path().join("free"));
         assert_eq!(std::fs::read(&p).unwrap(), b"content");
-        assert_eq!(
-            std::fs::read(tmp.path().join("taken")).unwrap(),
-            b"old",
-            "never overwrites"
-        );
-        assert_eq!(
-            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::read(tmp.path().join("taken")).unwrap(), b"old", "never overwrites");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         // Other link errors are not masked.
-        let broken =
-            |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EIO)) };
+        let broken = |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EIO)) };
         assert!(place_unique(&src, b"x", tmp.path(), |_| "other".into(), broken).is_err());
         assert!(!tmp.path().join("other").exists());
     }

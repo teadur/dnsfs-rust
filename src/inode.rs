@@ -4,7 +4,7 @@ use fuser::FileAttr;
 static EMPTY_DATA: Vec<u8> = Vec::new();
 static EMPTY_CONTENTS: Vec<u64> = Vec::new();
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug,Clone,PartialEq)]
 pub struct FileInode {
     pub inode_num: u64,
     pub attrs: FileAttr,
@@ -15,7 +15,7 @@ pub struct FileInode {
     pub parent: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug,Clone,PartialEq)]
 pub struct LinkInode {
     pub inode_num: u64,
     pub attrs: FileAttr,
@@ -27,7 +27,7 @@ pub struct LinkInode {
     pub target_path: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug,Clone,PartialEq)]
 pub struct DirectoryInode {
     pub inode_num: u64,
     pub attrs: FileAttr,
@@ -38,7 +38,7 @@ pub struct DirectoryInode {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug,Clone,PartialEq)]
 pub enum Inode {
     FileInode(FileInode),
     DirectoryInode(DirectoryInode),
@@ -57,7 +57,7 @@ pub trait InodeTrait {
     fn contents(&self) -> &Vec<u64>;
     fn set_attrs(&mut self, _: FileAttr);
     fn set_path(&mut self, _: String);
-    fn set_parent(&mut self, _: u64);
+    fn set_parent(&mut self, _:u64);
     /// Replace a regular file's data; EISDIR/EINVAL for other kinds.
     #[cfg(test)]
     fn set_data(&mut self, _: Vec<u8>) -> Result<(), i32>;
@@ -123,31 +123,31 @@ impl InodeTrait for Inode {
 
     fn set_attrs(&mut self, attrs: FileAttr) {
         match self {
-            Inode::FileInode(ref mut a) => a.attrs = attrs,
-            Inode::DirectoryInode(ref mut b) => b.attrs = attrs,
+            Inode::FileInode(ref mut a) =>  a.attrs = attrs,
+            Inode::DirectoryInode(ref mut b) =>  b.attrs = attrs,
             Inode::LinkInode(ref mut c) => c.attrs = attrs,
         };
     }
 
     fn set_path(&mut self, path: String) {
         match self {
-            Inode::FileInode(ref mut a) => a.path = path,
-            Inode::DirectoryInode(ref mut b) => b.path = path,
+            Inode::FileInode(ref mut a) =>  a.path = path,
+            Inode::DirectoryInode(ref mut b) =>  b.path = path,
             Inode::LinkInode(ref mut c) => c.path = path,
         };
     }
 
     fn set_parent(&mut self, parent: u64) {
         match self {
-            Inode::FileInode(ref mut a) => a.parent = parent,
-            Inode::DirectoryInode(ref mut b) => b.parent = parent,
+            Inode::FileInode(ref mut a) =>  a.parent = parent,
+            Inode::DirectoryInode(ref mut b) =>  b.parent = parent,
             Inode::LinkInode(ref mut c) => c.parent = parent,
         };
     }
 
     fn set_name(&mut self, name: String) {
         match self {
-            Inode::FileInode(ref mut a) => a.name = name,
+            Inode::FileInode(ref mut a) =>  a.name = name,
             Inode::DirectoryInode(ref mut b) => b.name = name,
             Inode::LinkInode(ref mut c) => c.name = name,
         };
@@ -165,3 +165,4 @@ impl InodeTrait for Inode {
         }
     }
 }
+

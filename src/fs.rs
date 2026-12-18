@@ -3,25 +3,22 @@
 //! read-only checks and flushing; the `op_*` methods here hold the logic and
 //! return errno values so they can be tested without a kernel.
 
-use crate::inode::{DirectoryInode, FileInode, Inode, InodeTrait, LinkInode};
-use dnsfs_rs::store::{
-    chunk_data, decode_chunk, decode_object, encode_object, encode_object_uncapped, Blob, BlobId,
-    BlobStore, Hash, Kind, Meta, Object, Snapshot, StoreError, CHUNK_SIZE, MAX_OBJECT_BYTES,
-};
-use fuser::{FileAttr, FileType, TimeOrNow};
-use libc::c_int;
-use libc::{
-    EACCES, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY,
-    EPERM,
-};
-use libc::{O_ACCMODE, O_RDONLY, O_RDWR, O_WRONLY};
 use log::debug;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::inode::{Inode, DirectoryInode, FileInode, LinkInode, InodeTrait};
+use std::path::Path;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use libc::c_int;
+use libc::{EACCES, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM};
+use libc::{O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE};
+use std::time::{SystemTime, Duration};
+use fuser::{TimeOrNow, FileAttr, FileType};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::UNIX_EPOCH;
-use std::time::{Duration, SystemTime};
+use dnsfs_rs::store::{
+    chunk_data, decode_chunk, decode_object, encode_object, encode_object_uncapped, Blob, BlobId, BlobStore, Hash,
+    Kind, Meta, Object, Snapshot, StoreError, CHUNK_SIZE, MAX_OBJECT_BYTES,
+};
 
 const FILE_HANDLE_READ_BIT: u64 = 1 << 63;
 pub const FILE_HANDLE_WRITE_BIT: u64 = 1 << 62;
@@ -35,7 +32,7 @@ const OBJECT_VERSION: u8 = 1;
 
 #[derive(Debug)]
 pub struct TreeFilesystem {
-    tree: BTreeMap<u64, Inode>,
+    tree: BTreeMap<u64, Inode>, 
     cur_inode: u64,
     block_size: u32,
     /// Last file handle number handed out.
@@ -65,18 +62,10 @@ impl TreeFilesystem {
     #[cfg(test)]
     pub fn empty(uid: u32, gid: u32) -> Self {
         let mut fs = TreeFilesystem::blank();
-        let _ = fs.create_inode(
-            "/".to_string(),
-            FileType::Directory,
-            0o755,
-            0,
-            uid,
-            gid,
-            0,
-            "".to_string(),
-        );
+        let _ = fs.create_inode("/".to_string(), FileType::Directory, 0o755, 0, uid, gid, 0, "".to_string());
         fs
     }
+
 }
 
 // Object (DNS backend) API.
@@ -93,104 +82,47 @@ impl TreeFilesystem {
     }
 
     /// Load object `hash` as a new inode (and its subtree); returns its ino.
-    fn load_node(
-        &mut self,
-        hash: &Hash,
-        store: &BlobStore,
-        path: String,
-        name: String,
-        parent: u64,
-    ) -> Result<u64, StoreError> {
-        let obj = decode_object(&store.get(&BlobId {
-            kind: Kind::Node,
-            hash: hash.clone(),
-        })?)?;
+    fn load_node(&mut self, hash: &Hash, store: &BlobStore, path: String, name: String, parent: u64) -> Result<u64, StoreError> {
+        let obj = decode_object(&store.get(&BlobId { kind: Kind::Node, hash: hash.clone() })?)?;
         self.cur_inode += 1;
         let ino = self.cur_inode;
         let inode = match obj {
-            Object::File {
-                meta, size, chunks, ..
-            } => {
+            Object::File { meta, size, chunks, .. } => {
                 let mut data = Vec::with_capacity(size.min(64 << 20) as usize);
                 for c in &chunks {
-                    data.extend(decode_chunk(&store.get(&BlobId {
-                        kind: Kind::Data,
-                        hash: c.clone(),
-                    })?)?);
+                    data.extend(decode_chunk(&store.get(&BlobId { kind: Kind::Data, hash: c.clone() })?)?);
                 }
                 if data.len() as u64 != size {
-                    return Err(StoreError::Decode(format!(
-                        "file {hash}: size {size} but chunks hold {}",
-                        data.len()
-                    )));
+                    return Err(StoreError::Decode(format!("file {hash}: size {size} but chunks hold {}", data.len())));
                 }
                 self.chunk_cache.insert(ino, chunks);
                 let attrs = self.attrs_from_meta(ino, FileType::RegularFile, &meta, size, 1)?;
-                Inode::FileInode(FileInode {
-                    inode_num: ino,
-                    attrs,
-                    path,
-                    data,
-                    num_links: 1,
-                    name,
-                    parent,
-                })
+                Inode::FileInode(FileInode { inode_num: ino, attrs, path, data, num_links: 1, name, parent })
             }
             Object::Symlink { meta, target, .. } => {
-                let attrs =
-                    self.attrs_from_meta(ino, FileType::Symlink, &meta, target.len() as u64, 1)?;
-                Inode::LinkInode(LinkInode {
-                    inode_num: ino,
-                    attrs,
-                    path,
-                    name,
-                    parent,
-                    num_links: 1,
-                    target_path: target,
-                })
+                let attrs = self.attrs_from_meta(ino, FileType::Symlink, &meta, target.len() as u64, 1)?;
+                Inode::LinkInode(LinkInode { inode_num: ino, attrs, path, name, parent, num_links: 1, target_path: target })
             }
             Object::Dir { meta, entries, .. } => {
                 // Insert the dir first so children can refer to it, then fill in contents.
                 let attrs = self.attrs_from_meta(ino, FileType::Directory, &meta, 0, 2)?;
-                self.set_inode(
-                    ino,
-                    Inode::DirectoryInode(DirectoryInode {
-                        inode_num: ino,
-                        attrs,
-                        path: path.clone(),
-                        contents: Vec::new(),
-                        num_links: 2,
-                        parent,
-                        name,
-                    }),
-                );
+                self.set_inode(ino, Inode::DirectoryInode(DirectoryInode {
+                    inode_num: ino, attrs, path: path.clone(), contents: Vec::new(), num_links: 2, parent, name,
+                }));
                 let mut contents = Vec::with_capacity(entries.len());
                 let mut subdirs = 0;
                 for (child_name, child_hash) in &entries {
-                    if child_name.is_empty()
-                        || child_name == "."
-                        || child_name == ".."
-                        || child_name.contains('/')
-                        || child_name.contains('\0')
-                    {
-                        return Err(StoreError::Decode(format!(
-                            "dir {hash}: invalid entry name {child_name:?}"
-                        )));
+                    if child_name.is_empty() || child_name == "." || child_name == ".." || child_name.contains('/') || child_name.contains('\0') {
+                        return Err(StoreError::Decode(format!("dir {hash}: invalid entry name {child_name:?}")));
                     }
-                    let child_path = Path::new(&path)
-                        .join(child_name)
-                        .to_string_lossy()
-                        .to_string();
-                    let child =
-                        self.load_node(child_hash, store, child_path, child_name.clone(), ino)?;
+                    let child_path = Path::new(&path).join(child_name).to_string_lossy().to_string();
+                    let child = self.load_node(child_hash, store, child_path, child_name.clone(), ino)?;
                     if matches!(self.get_inode(child), Some(Inode::DirectoryInode(_))) {
                         subdirs += 1;
                     }
                     contents.push(child);
                 }
-                let Some(Inode::DirectoryInode(mut d)) = self.tree.remove(&ino) else {
-                    unreachable!()
-                };
+                let Some(Inode::DirectoryInode(mut d)) = self.tree.remove(&ino) else { unreachable!() };
                 d.contents = contents;
                 d.num_links = 2 + subdirs;
                 d.attrs.nlink = 2 + subdirs;
@@ -202,14 +134,7 @@ impl TreeFilesystem {
         Ok(ino)
     }
 
-    fn attrs_from_meta(
-        &self,
-        ino: u64,
-        kind: FileType,
-        meta: &Meta,
-        size: u64,
-        nlink: u32,
-    ) -> Result<FileAttr, StoreError> {
+    fn attrs_from_meta(&self, ino: u64, kind: FileType, meta: &Meta, size: u64, nlink: u32) -> Result<FileAttr, StoreError> {
         let ctime = time_from_pair(meta.ctime)?;
         Ok(FileAttr {
             ino,
@@ -244,30 +169,15 @@ impl TreeFilesystem {
         self.snapshot_with(known, false)
     }
 
-    fn snapshot_with(
-        &mut self,
-        known: &HashSet<BlobId>,
-        capped: bool,
-    ) -> Result<Snapshot, StoreError> {
+    fn snapshot_with(&mut self, known: &HashSet<BlobId>, capped: bool) -> Result<Snapshot, StoreError> {
         self.too_large_dir = None;
-        let mut acc = SnapAcc {
-            known,
-            reachable: HashSet::new(),
-            new_blobs: Vec::new(),
-            capped,
-        };
+        let mut acc = SnapAcc { known, reachable: HashSet::new(), new_blobs: Vec::new(), capped };
         let root = self.snap_node(ROOT_INO, &mut acc)?;
-        Ok(Snapshot {
-            root,
-            reachable: acc.reachable,
-            new_blobs: acc.new_blobs,
-        })
+        Ok(Snapshot { root, reachable: acc.reachable, new_blobs: acc.new_blobs })
     }
 
     fn snap_node(&mut self, ino: u64, acc: &mut SnapAcc) -> Result<Hash, StoreError> {
-        let node = self
-            .tree
-            .get(&ino)
+        let node = self.tree.get(&ino)
             .ok_or_else(|| StoreError::Decode(format!("inode {ino} missing from tree")))?;
         let meta = meta_from_attrs(node.attrs());
         // Children first: their hashes go into this dir's object, and every
@@ -275,20 +185,12 @@ impl TreeFilesystem {
         let obj = match node {
             Inode::FileInode(f) => {
                 let all_known = |hs: &Vec<Hash>| {
-                    hs.iter().all(|h| {
-                        acc.known.contains(&BlobId {
-                            kind: Kind::Data,
-                            hash: h.clone(),
-                        })
-                    })
+                    hs.iter().all(|h| acc.known.contains(&BlobId { kind: Kind::Data, hash: h.clone() }))
                 };
                 let chunks = match self.chunk_cache.get(&ino).filter(|hs| all_known(hs)) {
                     Some(hs) => {
                         for h in hs {
-                            acc.reachable.insert(BlobId {
-                                kind: Kind::Data,
-                                hash: h.clone(),
-                            });
+                            acc.reachable.insert(BlobId { kind: Kind::Data, hash: h.clone() });
                         }
                         hs.clone()
                     }
@@ -302,57 +204,31 @@ impl TreeFilesystem {
                         hs
                     }
                 };
-                Object::File {
-                    v: OBJECT_VERSION,
-                    meta,
-                    size: f.data.len() as u64,
-                    chunks,
-                }
+                Object::File { v: OBJECT_VERSION, meta, size: f.data.len() as u64, chunks }
             }
-            Inode::LinkInode(l) => Object::Symlink {
-                v: OBJECT_VERSION,
-                meta,
-                target: l.target_path.clone(),
-            },
+            Inode::LinkInode(l) => Object::Symlink { v: OBJECT_VERSION, meta, target: l.target_path.clone() },
             Inode::DirectoryInode(d) => {
                 let children = d.contents.clone();
                 let mut entries = BTreeMap::new();
                 for child in children {
                     let h = self.snap_node(child, acc)?;
-                    let name = self
-                        .tree
-                        .get(&child)
-                        .map(|c| c.name().clone())
-                        .unwrap_or_default();
+                    let name = self.tree.get(&child).map(|c| c.name().clone()).unwrap_or_default();
                     if entries.insert(name.clone(), h).is_some() {
-                        return Err(StoreError::Decode(format!(
-                            "duplicate entry {name:?} in inode {ino}"
-                        )));
+                        return Err(StoreError::Decode(format!("duplicate entry {name:?} in inode {ino}")));
                     }
                 }
-                Object::Dir {
-                    v: OBJECT_VERSION,
-                    meta,
-                    entries,
-                }
+                Object::Dir { v: OBJECT_VERSION, meta, entries }
             }
         };
         if let Some(h) = self.hash_cache.get(&ino) {
-            let id = BlobId {
-                kind: Kind::Node,
-                hash: h.clone(),
-            };
+            let id = BlobId { kind: Kind::Node, hash: h.clone() };
             if acc.known.contains(&id) {
                 acc.reachable.insert(id);
                 return Ok(h.clone());
             }
         }
         let is_dir = matches!(obj, Object::Dir { .. });
-        let encode = if acc.capped {
-            encode_object
-        } else {
-            encode_object_uncapped
-        };
+        let encode = if acc.capped { encode_object } else { encode_object_uncapped };
         let blob = encode(&obj).inspect_err(|e| {
             if matches!(e, StoreError::TooLarge(_)) {
                 self.too_large_dir = Some(is_dir);
@@ -431,15 +307,7 @@ fn dir_entry_bytes(name: &str) -> usize {
 pub type DirEntry = (u64, i64, FileType, String);
 
 impl TreeFilesystem {
-    fn new_attrs(
-        &mut self,
-        kind: FileType,
-        perm: u16,
-        size: u64,
-        uid: u32,
-        gid: u32,
-        nlink: u32,
-    ) -> FileAttr {
+    fn new_attrs(&mut self, kind: FileType, perm: u16, size: u64, uid: u32, gid: u32, nlink: u32) -> FileAttr {
         let now = SystemTime::now();
         self.cur_inode += 1;
         FileAttr {
@@ -463,59 +331,26 @@ impl TreeFilesystem {
 
     /// Insert a new inode under `parent` (ino 1 for the root). Returns the new ino.
     /// `data` is the file content or the symlink target; ignored for directories.
-    fn insert_new(
-        &mut self,
-        path: String,
-        kind: FileType,
-        perm: u16,
-        uid: u32,
-        gid: u32,
-        parent: u64,
-        data: &[u8],
-    ) -> u64 {
-        let size = if kind == FileType::Directory {
-            0
-        } else {
-            data.len() as u64
-        };
+    fn insert_new(&mut self, path: String, kind: FileType, perm: u16, uid: u32, gid: u32, parent: u64, data: &[u8]) -> u64 {
+        let size = if kind == FileType::Directory { 0 } else { data.len() as u64 };
         let nlink = if kind == FileType::Directory { 2 } else { 1 };
         let attrs = self.new_attrs(kind, perm, size, uid, gid, nlink);
         let ino = attrs.ino;
         let name = if path == "/" {
             path.clone()
         } else {
-            Path::new(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
+            Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
         };
         let inode = match kind {
             FileType::Directory => Inode::DirectoryInode(DirectoryInode {
-                inode_num: ino,
-                attrs,
-                path,
-                contents: Vec::new(),
-                num_links: nlink,
-                parent,
-                name,
+                inode_num: ino, attrs, path, contents: Vec::new(), num_links: nlink, parent, name,
             }),
             FileType::Symlink => Inode::LinkInode(LinkInode {
-                inode_num: ino,
-                attrs,
-                path,
-                name,
-                parent,
-                num_links: nlink,
+                inode_num: ino, attrs, path, name, parent, num_links: nlink,
                 target_path: String::from_utf8_lossy(data).to_string(),
             }),
             _ => Inode::FileInode(FileInode {
-                inode_num: ino,
-                attrs,
-                path,
-                data: data.to_vec(),
-                num_links: nlink,
-                name,
-                parent,
+                inode_num: ino, attrs, path, data: data.to_vec(), num_links: nlink, name, parent,
             }),
         };
         if ino != ROOT_INO {
@@ -532,41 +367,14 @@ impl TreeFilesystem {
     }
 
     #[cfg(test)]
-    fn create_inode(
-        &mut self,
-        path: String,
-        ino_type: FileType,
-        mode: u16,
-        _size: u64,
-        uid: u32,
-        gid: u32,
-        parent: u64,
-        data: String,
-    ) -> &Inode {
+    fn create_inode(&mut self, path: String, ino_type: FileType, mode: u16, _size: u64, uid: u32, gid: u32, parent: u64, data: String) -> &Inode {
         let ino = self.insert_new(path, ino_type, mode, uid, gid, parent, data.as_bytes());
         self.get_inode(ino).expect("just inserted")
     }
 
     #[cfg(test)]
-    fn create_symlink(
-        &mut self,
-        path: String,
-        mode: u16,
-        _size: u64,
-        uid: u32,
-        gid: u32,
-        parent: u64,
-        target_path: String,
-    ) -> &Inode {
-        let ino = self.insert_new(
-            path,
-            FileType::Symlink,
-            mode,
-            uid,
-            gid,
-            parent,
-            target_path.as_bytes(),
-        );
+    fn create_symlink(&mut self, path: String, mode: u16, _size: u64, uid: u32, gid: u32, parent: u64, target_path: String) -> &Inode {
+        let ino = self.insert_new(path, FileType::Symlink, mode, uid, gid, parent, target_path.as_bytes());
         self.get_inode(ino).expect("just inserted")
     }
 
@@ -609,10 +417,7 @@ impl TreeFilesystem {
     pub fn new_file_handle(&mut self, can_read: bool, can_write: bool) -> u64 {
         self.next_fh += 1;
         let mut fh = self.next_fh;
-        assert!(
-            fh < FILE_HANDLE_READ_BIT.min(FILE_HANDLE_WRITE_BIT),
-            "file handles exhausted"
-        );
+        assert!(fh < FILE_HANDLE_READ_BIT.min(FILE_HANDLE_WRITE_BIT), "file handles exhausted");
         if can_read {
             fh |= FILE_HANDLE_READ_BIT;
         }
@@ -696,23 +501,11 @@ impl TreeFilesystem {
 
     /// Create a node of `kind` under `parent`: all checks, insert, parent
     /// mtime/ctime, dirty marking. Returns the new attributes.
-    fn make_node(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        kind: FileType,
-        perm: u16,
-        uid: u32,
-        gid: u32,
-        data: &[u8],
-    ) -> Result<FileAttr, c_int> {
+    fn make_node(&mut self, parent: u64, name: &OsStr, kind: FileType, perm: u16, uid: u32, gid: u32, data: &[u8]) -> Result<FileAttr, c_int> {
         let parent_path = self.writable_dir(parent, uid, gid)?;
         self.check_new_name(parent, name)?;
         self.check_dir_room(parent, name.to_str().ok_or(EINVAL)?, &[])?;
-        let path = Path::new(&parent_path)
-            .join(name)
-            .to_string_lossy()
-            .to_string();
+        let path = Path::new(&parent_path).join(name).to_string_lossy().to_string();
         let ino = self.insert_new(path, kind, perm, uid, gid, parent, data);
         self.touch(parent);
         self.mark_dirty(ino);
@@ -741,15 +534,9 @@ impl TreeFilesystem {
             Some(Inode::DirectoryInode(d)) => d,
             Some(_) => return Err(ENOTDIR),
         };
-        let parent = if ino == ROOT_INO || d.parent == 0 {
-            ino
-        } else {
-            d.parent
-        };
-        let mut all: Vec<(u64, FileType, String)> = vec![
-            (ino, FileType::Directory, ".".into()),
-            (parent, FileType::Directory, "..".into()),
-        ];
+        let parent = if ino == ROOT_INO || d.parent == 0 { ino } else { d.parent };
+        let mut all: Vec<(u64, FileType, String)> =
+            vec![(ino, FileType::Directory, ".".into()), (parent, FileType::Directory, "..".into())];
         for c in &d.contents {
             if let Some(n) = self.get_inode(*c) {
                 all.push((*c, n.attrs().kind, n.name().clone()));
@@ -794,11 +581,7 @@ impl TreeFilesystem {
         let ok = (mask & libc::R_OK == 0 || self.can_read(&a, uid, gid))
             && (mask & libc::W_OK == 0 || self.can_write(&a, uid, gid))
             && (mask & libc::X_OK == 0 || self.can_execute(&a, uid, gid));
-        if ok {
-            Ok(())
-        } else {
-            Err(EACCES)
-        }
+        if ok { Ok(()) } else { Err(EACCES) }
     }
 
     pub fn op_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, c_int> {
@@ -878,19 +661,8 @@ impl TreeFilesystem {
     /// group or set explicit times; only root may change the owner; size and
     /// "now" times need write permission (or ownership, for times). A size
     /// change through a write file handle `fh` (ftruncate) is always allowed.
-    pub fn op_setattr(
-        &mut self,
-        ino: u64,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        fh: Option<u64>,
-        req_uid: u32,
-        req_gid: u32,
-    ) -> Result<FileAttr, c_int> {
+    pub fn op_setattr(&mut self, ino: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>,
+                      atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, fh: Option<u64>, req_uid: u32, req_gid: u32) -> Result<FileAttr, c_int> {
         let a = self.op_getattr(ino)?;
         let owner = req_uid == 0 || req_uid == a.uid;
         let writer = self.can_write(&a, req_uid, req_gid);
@@ -943,40 +715,17 @@ impl TreeFilesystem {
         Ok(attrs)
     }
 
-    pub fn op_create(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        uid: u32,
-        gid: u32,
-    ) -> Result<FileAttr, c_int> {
+    pub fn op_create(&mut self, parent: u64, name: &OsStr, mode: u32, umask: u32, uid: u32, gid: u32) -> Result<FileAttr, c_int> {
         let perm = (mode & !umask & 0o7777) as u16;
         self.make_node(parent, name, FileType::RegularFile, perm, uid, gid, b"")
     }
 
-    pub fn op_mkdir(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        uid: u32,
-        gid: u32,
-    ) -> Result<FileAttr, c_int> {
+    pub fn op_mkdir(&mut self, parent: u64, name: &OsStr, mode: u32, umask: u32, uid: u32, gid: u32) -> Result<FileAttr, c_int> {
         let perm = (mode & !umask & 0o7777) as u16;
         self.make_node(parent, name, FileType::Directory, perm, uid, gid, b"")
     }
 
-    pub fn op_symlink(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        target: &Path,
-        uid: u32,
-        gid: u32,
-    ) -> Result<FileAttr, c_int> {
+    pub fn op_symlink(&mut self, parent: u64, name: &OsStr, target: &Path, uid: u32, gid: u32) -> Result<FileAttr, c_int> {
         // POSIX: the target is stored verbatim and never resolved here.
         let target = target.as_os_str().as_bytes();
         if target.is_empty() {
@@ -1006,13 +755,7 @@ impl TreeFilesystem {
         self.mark_dirty(parent);
     }
 
-    pub fn op_unlink(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        uid: u32,
-        gid: u32,
-    ) -> Result<(), c_int> {
+    pub fn op_unlink(&mut self, parent: u64, name: &OsStr, uid: u32, gid: u32) -> Result<(), c_int> {
         self.writable_dir(parent, uid, gid)?;
         let child = self.find_child(parent, name).ok_or(ENOENT)?;
         if matches!(self.get_inode(child), Some(Inode::DirectoryInode(_))) {
@@ -1073,15 +816,7 @@ impl TreeFilesystem {
 
     /// rename(2) without flags: an existing target is replaced if compatible
     /// (file over non-directory, directory over empty directory).
-    pub fn op_rename(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        new_parent: u64,
-        new_name: &OsStr,
-        uid: u32,
-        gid: u32,
-    ) -> Result<(), c_int> {
+    pub fn op_rename(&mut self, parent: u64, name: &OsStr, new_parent: u64, new_name: &OsStr, uid: u32, gid: u32) -> Result<(), c_int> {
         self.writable_dir(parent, uid, gid)?;
         let new_parent_path = self.writable_dir(new_parent, uid, gid)?;
         let src = self.find_child(parent, name).ok_or(ENOENT)?;
@@ -1097,19 +832,14 @@ impl TreeFilesystem {
             return Err(EINVAL);
         }
         let existing = self.find_child(new_parent, new_name);
-        let replacing: Vec<u64> = existing
-            .into_iter()
-            .chain((parent == new_parent).then_some(src))
-            .collect();
+        let replacing: Vec<u64> = existing.into_iter().chain((parent == new_parent).then_some(src)).collect();
         self.check_dir_room(new_parent, new_s, &replacing)?;
         if let Some(dst) = existing {
             if dst == src {
                 return Ok(());
             }
             match (src_is_dir, self.get_inode(dst)) {
-                (true, Some(Inode::DirectoryInode(d))) if !d.contents.is_empty() => {
-                    return Err(ENOTEMPTY)
-                }
+                (true, Some(Inode::DirectoryInode(d))) if !d.contents.is_empty() => return Err(ENOTEMPTY),
                 (true, Some(Inode::DirectoryInode(_))) => {}
                 (true, _) => return Err(ENOTDIR),
                 (false, Some(Inode::DirectoryInode(_))) => return Err(EISDIR),
@@ -1140,13 +870,7 @@ impl TreeFilesystem {
             a.ctime = SystemTime::now();
             n.set_attrs(a);
         }
-        self.repath(
-            src,
-            Path::new(&new_parent_path)
-                .join(new_name)
-                .to_string_lossy()
-                .to_string(),
-        );
+        self.repath(src, Path::new(&new_parent_path).join(new_name).to_string_lossy().to_string());
         self.touch(parent);
         self.touch(new_parent);
         self.mark_dirty(src);
@@ -1155,12 +879,7 @@ impl TreeFilesystem {
 
     pub fn statfs_values(&self) -> StatfsValues {
         let bsize = CHUNK_SIZE as u64;
-        let used: u64 = self
-            .tree
-            .values()
-            .map(|n| n.data().len() as u64)
-            .sum::<u64>()
-            .div_ceil(bsize);
+        let used: u64 = self.tree.values().map(|n| n.data().len() as u64).sum::<u64>().div_ceil(bsize);
         let bfree = STATFS_BLOCKS.saturating_sub(used);
         StatfsValues {
             blocks: STATFS_BLOCKS,
@@ -1251,12 +970,8 @@ fn time_from_pair((secs, nanos): (i64, u32)) -> Result<SystemTime, StoreError> {
     } else {
         UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
     };
-    t.and_then(|t| t.checked_add(nanos)).ok_or_else(|| {
-        StoreError::Decode(format!(
-            "time {secs}.{:09} is out of range",
-            nanos.as_nanos()
-        ))
-    })
+    t.and_then(|t| t.checked_add(nanos))
+        .ok_or_else(|| StoreError::Decode(format!("time {secs}.{:09} is out of range", nanos.as_nanos())))
 }
 
 #[cfg(test)]
@@ -1289,27 +1004,15 @@ mod tests {
                 Inode::LinkInode(l) => l.target_path.clone().into_bytes(),
                 Inode::DirectoryInode(_) => Vec::new(),
             };
-            out.insert(
-                path.clone(),
-                Entry {
-                    kind: a.kind,
-                    perm: a.perm,
-                    uid: a.uid,
-                    gid: a.gid,
-                    atime: a.atime,
-                    mtime: a.mtime,
-                    ctime: a.ctime,
-                    content,
-                },
-            );
+            out.insert(path.clone(), Entry {
+                kind: a.kind, perm: a.perm, uid: a.uid, gid: a.gid,
+                atime: a.atime, mtime: a.mtime, ctime: a.ctime, content,
+            });
             if let Inode::DirectoryInode(d) = node {
                 for child in &d.contents {
                     let c = fs.get_inode(*child).expect("child in tree");
                     assert_eq!(c.parent(), ino);
-                    let p = Path::new(&path)
-                        .join(c.name())
-                        .to_string_lossy()
-                        .to_string();
+                    let p = Path::new(&path).join(c.name()).to_string_lossy().to_string();
                     walk(fs, *child, p, out);
                 }
             }
@@ -1320,22 +1023,8 @@ mod tests {
     }
 
     fn add_file(fs: &mut TreeFilesystem, parent: u64, name: &str, data: &[u8], mode: u16) -> u64 {
-        let path = Path::new(fs.get_inode(parent).unwrap().path())
-            .join(name)
-            .to_string_lossy()
-            .to_string();
-        let ino = fs
-            .create_inode(
-                path,
-                FileType::RegularFile,
-                mode,
-                0,
-                1000,
-                1000,
-                parent,
-                String::new(),
-            )
-            .inode_num();
+        let path = Path::new(fs.get_inode(parent).unwrap().path()).join(name).to_string_lossy().to_string();
+        let ino = fs.create_inode(path, FileType::RegularFile, mode, 0, 1000, 1000, parent, String::new()).inode_num();
         set_file_data(fs, ino, data);
         ino
     }
@@ -1350,48 +1039,17 @@ mod tests {
     }
 
     fn add_dir(fs: &mut TreeFilesystem, parent: u64, name: &str) -> u64 {
-        let path = Path::new(fs.get_inode(parent).unwrap().path())
-            .join(name)
-            .to_string_lossy()
-            .to_string();
-        fs.create_inode(
-            path,
-            FileType::Directory,
-            0o750,
-            0,
-            1000,
-            1000,
-            parent,
-            String::new(),
-        )
-        .inode_num()
+        let path = Path::new(fs.get_inode(parent).unwrap().path()).join(name).to_string_lossy().to_string();
+        fs.create_inode(path, FileType::Directory, 0o750, 0, 1000, 1000, parent, String::new()).inode_num()
     }
 
     fn add_link(fs: &mut TreeFilesystem, parent: u64, name: &str, target: &str) -> u64 {
-        let path = Path::new(fs.get_inode(parent).unwrap().path())
-            .join(name)
-            .to_string_lossy()
-            .to_string();
-        fs.create_symlink(
-            path,
-            0o777,
-            target.len() as u64,
-            1000,
-            1000,
-            parent,
-            target.to_string(),
-        )
-        .inode_num()
+        let path = Path::new(fs.get_inode(parent).unwrap().path()).join(name).to_string_lossy().to_string();
+        fs.create_symlink(path, 0o777, target.len() as u64, 1000, 1000, parent, target.to_string()).inode_num()
     }
 
     fn store_of(snap: &dnsfs_rs::store::Snapshot) -> BlobStore {
-        BlobStore {
-            blobs: snap
-                .new_blobs
-                .iter()
-                .map(|b| (b.id.clone(), b.bytes.clone()))
-                .collect(),
-        }
+        BlobStore { blobs: snap.new_blobs.iter().map(|b| (b.id.clone(), b.bytes.clone())).collect() }
     }
 
     fn sample() -> (TreeFilesystem, u64) {
@@ -1419,10 +1077,7 @@ mod tests {
         assert!(!fs.is_dirty());
         assert_eq!(snap.new_blobs.len(), 1);
         assert_eq!(snap.reachable.len(), 1);
-        let root_id = BlobId {
-            kind: Kind::Node,
-            hash: snap.root.clone(),
-        };
+        let root_id = BlobId { kind: Kind::Node, hash: snap.root.clone() };
         assert!(snap.reachable.contains(&root_id));
         let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
         assert!(!loaded.is_dirty());
@@ -1501,19 +1156,9 @@ mod tests {
         assert_ne!(second.root, first.root);
 
         let new_chunk = chunk_data(&data)[1].id.clone();
-        let node_of = |fs: &TreeFilesystem, ino: u64| BlobId {
-            kind: Kind::Node,
-            hash: fs.hash_cache[&ino].clone(),
-        };
-        let expected: HashSet<BlobId> = [
-            new_chunk,
-            node_of(&fs, f),
-            node_of(&fs, d2),
-            node_of(&fs, d1),
-            node_of(&fs, 1),
-        ]
-        .into_iter()
-        .collect();
+        let node_of = |fs: &TreeFilesystem, ino: u64| BlobId { kind: Kind::Node, hash: fs.hash_cache[&ino].clone() };
+        let expected: HashSet<BlobId> = [new_chunk, node_of(&fs, f), node_of(&fs, d2), node_of(&fs, d1), node_of(&fs, 1)]
+            .into_iter().collect();
         let got: HashSet<BlobId> = second.new_blobs.iter().map(|b| b.id.clone()).collect();
         assert_eq!(got, expected);
         assert_eq!(second.new_blobs.len(), 5);
@@ -1532,43 +1177,13 @@ mod tests {
     #[test]
     fn out_of_range_times_fail_load_cleanly() {
         use dnsfs_rs::store::encode_object;
-        for t in [
-            (i64::MIN, 0),
-            (i64::MIN + 1, 999_999_999),
-            (i64::MAX, 999_999_999),
-        ] {
-            let meta = Meta {
-                mode: 0o644,
-                uid: 1,
-                gid: 1,
-                atime: (0, 0),
-                mtime: t,
-                ctime: (0, 0),
-            };
-            let file = encode_object(&Object::File {
-                v: 1,
-                meta: meta.clone(),
-                size: 0,
-                chunks: vec![],
-            })
-            .unwrap();
-            let dmeta = Meta {
-                mode: 0o755,
-                ..meta
-            };
+        for t in [(i64::MIN, 0), (i64::MIN + 1, 999_999_999), (i64::MAX, 999_999_999)] {
+            let meta = Meta { mode: 0o644, uid: 1, gid: 1, atime: (0, 0), mtime: t, ctime: (0, 0) };
+            let file = encode_object(&Object::File { v: 1, meta: meta.clone(), size: 0, chunks: vec![] }).unwrap();
+            let dmeta = Meta { mode: 0o755, ..meta };
             let entries = BTreeMap::from([("f".to_string(), file.id.hash.clone())]);
-            let root = encode_object(&Object::Dir {
-                v: 1,
-                meta: dmeta,
-                entries,
-            })
-            .unwrap();
-            let store = BlobStore {
-                blobs: [file, root.clone()]
-                    .into_iter()
-                    .map(|b| (b.id, b.bytes))
-                    .collect(),
-            };
+            let root = encode_object(&Object::Dir { v: 1, meta: dmeta, entries }).unwrap();
+            let store = BlobStore { blobs: [file, root.clone()].into_iter().map(|b| (b.id, b.bytes)).collect() };
             match TreeFilesystem::from_objects(&root.id.hash, &store) {
                 Err(StoreError::Decode(m)) => assert!(m.contains("time"), "{m}"),
                 // representable after all: it must round-trip
@@ -1590,25 +1205,13 @@ mod tests {
         let full = store_of(&snap);
         assert!(TreeFilesystem::from_objects(&"0".repeat(32), &full).is_err());
         for id in &snap.reachable {
-            let mut s = BlobStore {
-                blobs: full.blobs.clone(),
-            };
+            let mut s = BlobStore { blobs: full.blobs.clone() };
             s.blobs.remove(id);
-            assert!(
-                TreeFilesystem::from_objects(&snap.root, &s).is_err(),
-                "missing {:?}",
-                id
-            );
+            assert!(TreeFilesystem::from_objects(&snap.root, &s).is_err(), "missing {:?}", id);
         }
         // corrupted bytes are rejected too
-        let mut s = BlobStore {
-            blobs: full.blobs.clone(),
-        };
-        let any_chunk = snap
-            .reachable
-            .iter()
-            .find(|i| i.kind == Kind::Data)
-            .unwrap();
+        let mut s = BlobStore { blobs: full.blobs.clone() };
+        let any_chunk = snap.reachable.iter().find(|i| i.kind == Kind::Data).unwrap();
         s.blobs.insert(any_chunk.clone(), b"AAAA".to_vec());
         assert!(TreeFilesystem::from_objects(&snap.root, &s).is_err());
     }
@@ -1619,10 +1222,7 @@ mod tests {
         for i in 0..2000 {
             add_file(&mut fs, 1, &format!("{:040}", i), b"", 0o644);
         }
-        assert!(matches!(
-            fs.snapshot(&HashSet::new()),
-            Err(StoreError::TooLarge(_))
-        ));
+        assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
         assert_eq!(fs.too_large_dir(), Some(true));
     }
 
@@ -1677,29 +1277,13 @@ mod tests {
     #[test]
     fn rmdir_nonempty_enotempty() {
         let mut fs = TreeFilesystem::empty(1000, 1000);
-        let d = fs
-            .op_mkdir(1, OsStr::new("d"), 0o777, 0o022, 1000, 1000)
-            .unwrap()
-            .ino;
+        let d = fs.op_mkdir(1, OsStr::new("d"), 0o777, 0o022, 1000, 1000).unwrap().ino;
         assert_eq!(fs.get_inode(d).unwrap().attrs().perm, 0o755);
-        assert_eq!(
-            fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000)
-                .map(|a| a.ino),
-            Err(libc::EEXIST)
-        );
+        assert_eq!(fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).map(|a| a.ino), Err(libc::EEXIST));
         let f = add_file(&mut fs, d, "f", b"x", 0o644);
-        assert_eq!(
-            fs.op_rmdir(1, OsStr::new("d"), 1000, 1000),
-            Err(libc::ENOTEMPTY)
-        );
-        assert_eq!(
-            fs.op_rmdir(d, OsStr::new("f"), 1000, 1000),
-            Err(libc::ENOTDIR)
-        );
-        assert_eq!(
-            fs.op_rmdir(1, OsStr::new("nope"), 1000, 1000),
-            Err(libc::ENOENT)
-        );
+        assert_eq!(fs.op_rmdir(1, OsStr::new("d"), 1000, 1000), Err(libc::ENOTEMPTY));
+        assert_eq!(fs.op_rmdir(d, OsStr::new("f"), 1000, 1000), Err(libc::ENOTDIR));
+        assert_eq!(fs.op_rmdir(1, OsStr::new("nope"), 1000, 1000), Err(libc::ENOENT));
         assert_eq!(fs.op_unlink(d, OsStr::new("f"), 1000, 1000), Ok(()));
         assert!(fs.get_inode(f).is_none());
         assert_eq!(fs.op_rmdir(1, OsStr::new("d"), 1000, 1000), Ok(()));
@@ -1707,16 +1291,9 @@ mod tests {
         assert_eq!(child(&fs, 1, "d"), None);
         assert!(fs.get_inode(1).unwrap().contents().is_empty());
         // unlink refuses directories
-        fs.op_mkdir(1, OsStr::new("e"), 0o755, 0, 1000, 1000)
-            .unwrap();
-        assert_eq!(
-            fs.op_unlink(1, OsStr::new("e"), 1000, 1000),
-            Err(libc::EISDIR)
-        );
-        assert_eq!(
-            fs.op_unlink(1, OsStr::new("nope"), 1000, 1000),
-            Err(libc::ENOENT)
-        );
+        fs.op_mkdir(1, OsStr::new("e"), 0o755, 0, 1000, 1000).unwrap();
+        assert_eq!(fs.op_unlink(1, OsStr::new("e"), 1000, 1000), Err(libc::EISDIR));
+        assert_eq!(fs.op_unlink(1, OsStr::new("nope"), 1000, 1000), Err(libc::ENOENT));
     }
 
     #[test]
@@ -1728,9 +1305,7 @@ mod tests {
         a.mtime = old_mtime;
         a.ctime = old_mtime;
         fs.get_inode_mut(1).unwrap().set_attrs(a);
-        let d = fs
-            .op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000)
-            .unwrap();
+        let d = fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).unwrap();
         assert_eq!(d.kind, FileType::Directory);
         assert_eq!(d.nlink, 2);
         let root = *fs.get_inode(1).unwrap().attrs();
@@ -1747,18 +1322,13 @@ mod tests {
         let b = add_dir(&mut fs, a, "b");
         add_file(&mut fs, b, "f", b"x", 0o644);
         let c = add_dir(&mut fs, 1, "c");
-        fs.op_rename(1, OsStr::new("a"), c, OsStr::new("z"), 1000, 1000)
-            .unwrap();
+        fs.op_rename(1, OsStr::new("a"), c, OsStr::new("z"), 1000, 1000).unwrap();
         let d = dump(&fs); // asserts stored paths match the walk
         assert!(d.contains_key("/c/z/b/f"));
         // the moved subtree can still be renamed by name
-        fs.op_rename(b, OsStr::new("f"), 1, OsStr::new("g"), 1000, 1000)
-            .unwrap();
+        fs.op_rename(b, OsStr::new("f"), 1, OsStr::new("g"), 1000, 1000).unwrap();
         assert!(dump(&fs).contains_key("/g"));
-        assert_eq!(
-            fs.op_rename(1, OsStr::new("nope"), 1, OsStr::new("x"), 1000, 1000),
-            Err(libc::ENOENT)
-        );
+        assert_eq!(fs.op_rename(1, OsStr::new("nope"), 1, OsStr::new("x"), 1000, 1000), Err(libc::ENOENT));
     }
 
     /// Every mutation leaves the changed inode and all its ancestors (and the
@@ -1778,10 +1348,7 @@ mod tests {
         let check = |fs: &TreeFilesystem, inos: &[u64], what: &str| {
             assert!(fs.is_dirty(), "{what}: tree not dirty");
             for i in inos {
-                assert!(
-                    !fs.hash_cache.contains_key(i),
-                    "{what}: inode {i} still cached"
-                );
+                assert!(!fs.hash_cache.contains_key(i), "{what}: inode {i} still cached");
             }
         };
 
@@ -1794,24 +1361,11 @@ mod tests {
         check(&fs, &[f, b, a, 1], "truncate");
 
         let (mut fs, a, b, f, _) = setup();
-        fs.op_setattr(
-            f,
-            Some(0o600),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            1000,
-            1000,
-        )
-        .unwrap();
+        fs.op_setattr(f, Some(0o600), None, None, None, None, None, None, 1000, 1000).unwrap();
         check(&fs, &[f, b, a, 1], "chmod");
 
         let (mut fs, a, b, _, _) = setup();
-        fs.op_create(b, OsStr::new("new"), 0o644, 0, 1000, 1000)
-            .unwrap();
+        fs.op_create(b, OsStr::new("new"), 0o644, 0, 1000, 1000).unwrap();
         check(&fs, &[b, a, 1], "create");
 
         let (mut fs, a, b, _, _) = setup();
@@ -1819,28 +1373,19 @@ mod tests {
         check(&fs, &[b, a, 1], "unlink");
 
         let (mut fs, a, b, _, other) = setup();
-        fs.op_rename(b, OsStr::new("f"), other, OsStr::new("g"), 1000, 1000)
-            .unwrap();
+        fs.op_rename(b, OsStr::new("f"), other, OsStr::new("g"), 1000, 1000).unwrap();
         check(&fs, &[b, a, other, 1], "rename");
 
         let (mut fs, a, b, _, _) = setup();
-        fs.op_symlink(b, OsStr::new("l"), Path::new("f"), 1000, 1000)
-            .unwrap();
+        fs.op_symlink(b, OsStr::new("l"), Path::new("f"), 1000, 1000).unwrap();
         check(&fs, &[b, a, 1], "symlink");
 
         let (mut fs, a, b, _, _) = setup();
-        fs.op_mkdir(b, OsStr::new("m"), 0o755, 0, 1000, 1000)
-            .unwrap();
+        fs.op_mkdir(b, OsStr::new("m"), 0o755, 0, 1000, 1000).unwrap();
         check(&fs, &[b, a, 1], "mkdir");
 
         let (mut fs, a, _, _, _) = setup();
-        fs.op_unlink(
-            fs.find_child(a, OsStr::new("b")).unwrap(),
-            OsStr::new("f"),
-            1000,
-            1000,
-        )
-        .unwrap();
+        fs.op_unlink(fs.find_child(a, OsStr::new("b")).unwrap(), OsStr::new("f"), 1000, 1000).unwrap();
         fs.snapshot(&HashSet::new()).unwrap();
         fs.op_rmdir(a, OsStr::new("b"), 1000, 1000).unwrap();
         check(&fs, &[a, 1], "rmdir");
@@ -1862,9 +1407,7 @@ mod tests {
         assert_eq!(fs.op_read(f, 100, 10), Ok(Vec::new()));
         assert!(!fs.is_dirty());
         // failed mutations do not either
-        assert!(fs
-            .op_mkdir(1, OsStr::new("f"), 0o755, 0, 1000, 1000)
-            .is_err());
+        assert!(fs.op_mkdir(1, OsStr::new("f"), 0o755, 0, 1000, 1000).is_err());
         assert!(fs.op_rmdir(1, OsStr::new("missing"), 1000, 1000).is_err());
         assert!(!fs.is_dirty());
     }
@@ -1887,46 +1430,12 @@ mod tests {
         let mut fs = TreeFilesystem::empty(1000, 1000);
         let f = add_file(&mut fs, 1, "ro", b"hello", 0o444);
         // truncate(2) by path needs write permission
-        assert_eq!(
-            fs.op_setattr(f, None, None, None, Some(1), None, None, None, 1000, 1000)
-                .map(|a| a.size),
-            Err(libc::EACCES)
-        );
+        assert_eq!(fs.op_setattr(f, None, None, None, Some(1), None, None, None, 1000, 1000).map(|a| a.size), Err(libc::EACCES));
         let read_fh = fs.new_file_handle(true, false);
-        assert_eq!(
-            fs.op_setattr(
-                f,
-                None,
-                None,
-                None,
-                Some(1),
-                None,
-                None,
-                Some(read_fh),
-                1000,
-                1000
-            )
-            .map(|a| a.size),
-            Err(libc::EACCES)
-        );
+        assert_eq!(fs.op_setattr(f, None, None, None, Some(1), None, None, Some(read_fh), 1000, 1000).map(|a| a.size), Err(libc::EACCES));
         // ftruncate(2) on an fd opened for writing succeeds
         let write_fh = fs.new_file_handle(false, true);
-        assert_eq!(
-            fs.op_setattr(
-                f,
-                None,
-                None,
-                None,
-                Some(2),
-                None,
-                None,
-                Some(write_fh),
-                1000,
-                1000
-            )
-            .map(|a| a.size),
-            Ok(2)
-        );
+        assert_eq!(fs.op_setattr(f, None, None, None, Some(2), None, None, Some(write_fh), 1000, 1000).map(|a| a.size), Ok(2));
         assert_eq!(data_of(&fs, f), b"he");
     }
 
@@ -1943,10 +1452,7 @@ mod tests {
     #[test]
     fn file_size_limit_is_enforced_at_write_time() {
         let mut fs = TreeFilesystem::empty(1000, 1000);
-        let f = fs
-            .op_create(1, OsStr::new("f"), 0o644, 0, 1000, 1000)
-            .unwrap()
-            .ino;
+        let f = fs.op_create(1, OsStr::new("f"), 0o644, 0, 1000, 1000).unwrap().ino;
         assert_eq!(fs.op_write(f, 16 << 20, b"x"), Err(libc::EFBIG));
         assert_eq!(fs.op_truncate(f, 16 << 20), Err(libc::EFBIG));
         assert_eq!(fs.op_write(f, MAX_FILE_BYTES - 1, b"x"), Ok(1));
@@ -1964,9 +1470,7 @@ mod tests {
         a.ctime = a.atime;
         fs.get_inode_mut(f).unwrap().set_attrs(a);
         fs.mark_dirty(f);
-        let snap = fs
-            .snapshot(&HashSet::new())
-            .expect("a maximum-size file fits");
+        let snap = fs.snapshot(&HashSet::new()).expect("a maximum-size file fits");
         let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
         assert_eq!(dump(&loaded)["/f"].content.len() as u64, MAX_FILE_BYTES);
     }
@@ -1977,10 +1481,7 @@ mod tests {
     fn dir_entry_budget_is_enforced_at_create_time() {
         for name_char in ['n', '\u{1}'] {
             let mut fs = TreeFilesystem::empty(1000, 1000);
-            let d = fs
-                .op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000)
-                .unwrap()
-                .ino;
+            let d = fs.op_mkdir(1, OsStr::new("d"), 0o755, 0, 1000, 1000).unwrap().ino;
             let name = |i: usize, c: char| format!("{i:05}{}", c.to_string().repeat(250));
             let mut n = 0;
             let err = loop {
@@ -1994,65 +1495,17 @@ mod tests {
             assert!(n > 0);
             assert_eq!(fs.get_inode(d).unwrap().contents().len(), n);
             // the other entry kinds and renames into the full dir are refused too
-            assert_eq!(
-                fs.op_mkdir(d, OsStr::new(&name(n, name_char)), 0o755, 0, 1000, 1000)
-                    .map(|_| ()),
-                Err(libc::ENOSPC)
-            );
-            assert_eq!(
-                fs.op_symlink(
-                    d,
-                    OsStr::new(&name(n, name_char)),
-                    Path::new("t"),
-                    1000,
-                    1000
-                )
-                .map(|_| ()),
-                Err(libc::ENOSPC)
-            );
-            fs.op_create(1, OsStr::new("outside"), 0o644, 0, 1000, 1000)
-                .unwrap();
-            assert_eq!(
-                fs.op_rename(
-                    1,
-                    OsStr::new("outside"),
-                    d,
-                    OsStr::new(&name(n, name_char)),
-                    1000,
-                    1000
-                ),
-                Err(libc::ENOSPC)
-            );
+            assert_eq!(fs.op_mkdir(d, OsStr::new(&name(n, name_char)), 0o755, 0, 1000, 1000).map(|_| ()), Err(libc::ENOSPC));
+            assert_eq!(fs.op_symlink(d, OsStr::new(&name(n, name_char)), Path::new("t"), 1000, 1000).map(|_| ()), Err(libc::ENOSPC));
+            fs.op_create(1, OsStr::new("outside"), 0o644, 0, 1000, 1000).unwrap();
+            assert_eq!(fs.op_rename(1, OsStr::new("outside"), d, OsStr::new(&name(n, name_char)), 1000, 1000), Err(libc::ENOSPC));
             // replacing an entry, or renaming inside the dir to a name of the same length, is fine
-            assert_eq!(
-                fs.op_rename(
-                    1,
-                    OsStr::new("outside"),
-                    d,
-                    OsStr::new(&name(0, name_char)),
-                    1000,
-                    1000
-                ),
-                Ok(())
-            );
-            assert_eq!(
-                fs.op_rename(
-                    d,
-                    OsStr::new(&name(1, name_char)),
-                    d,
-                    OsStr::new(&name(n, name_char)),
-                    1000,
-                    1000
-                ),
-                Ok(())
-            );
-            fs.snapshot(&HashSet::new())
-                .expect("the full directory still encodes");
+            assert_eq!(fs.op_rename(1, OsStr::new("outside"), d, OsStr::new(&name(0, name_char)), 1000, 1000), Ok(()));
+            assert_eq!(fs.op_rename(d, OsStr::new(&name(1, name_char)), d, OsStr::new(&name(n, name_char)), 1000, 1000), Ok(()));
+            fs.snapshot(&HashSet::new()).expect("the full directory still encodes");
             // removing an entry makes room again
-            fs.op_unlink(d, OsStr::new(&name(2, name_char)), 1000, 1000)
-                .unwrap();
-            fs.op_create(d, OsStr::new(&name(2, name_char)), 0o644, 0, 1000, 1000)
-                .unwrap();
+            fs.op_unlink(d, OsStr::new(&name(2, name_char)), 1000, 1000).unwrap();
+            fs.op_create(d, OsStr::new(&name(2, name_char)), 0o644, 0, 1000, 1000).unwrap();
             fs.snapshot(&HashSet::new()).unwrap();
         }
     }
@@ -2061,18 +1514,9 @@ mod tests {
     fn overlong_symlink_target_is_enametoolong() {
         let mut fs = TreeFilesystem::empty(1000, 1000);
         let long = "a".repeat(SYMLINK_MAX + 1);
-        assert_eq!(
-            fs.op_symlink(1, OsStr::new("l"), Path::new(&long), 1000, 1000)
-                .map(|_| ()),
-            Err(libc::ENAMETOOLONG)
-        );
+        assert_eq!(fs.op_symlink(1, OsStr::new("l"), Path::new(&long), 1000, 1000).map(|_| ()), Err(libc::ENAMETOOLONG));
         let ok = "a".repeat(SYMLINK_MAX);
-        assert_eq!(
-            fs.op_symlink(1, OsStr::new("l"), Path::new(&ok), 1000, 1000)
-                .unwrap()
-                .size,
-            SYMLINK_MAX as u64
-        );
+        assert_eq!(fs.op_symlink(1, OsStr::new("l"), Path::new(&ok), 1000, 1000).unwrap().size, SYMLINK_MAX as u64);
     }
 
     /// The recovery backstop: a tree holding an object over the limit (built
@@ -2083,25 +1527,15 @@ mod tests {
         for i in 0..2000 {
             add_file(&mut fs, 1, &format!("{:040}", i), b"", 0o644);
         }
-        assert!(matches!(
-            fs.snapshot(&HashSet::new()),
-            Err(StoreError::TooLarge(_))
-        ));
+        assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
         let snap = fs.snapshot_uncapped(&HashSet::new()).unwrap();
-        let root = snap
-            .new_blobs
-            .iter()
-            .find(|b| b.id.hash == snap.root)
-            .unwrap();
+        let root = snap.new_blobs.iter().find(|b| b.id.hash == snap.root).unwrap();
         assert!(root.bytes.len() > dnsfs_rs::store::MAX_OBJECT_BYTES);
         let loaded = TreeFilesystem::from_objects(&snap.root, &store_of(&snap)).unwrap();
         assert_eq!(loaded.get_inode(1).unwrap().contents().len(), 2000);
         // and the capped snapshot still refuses it afterwards
         fs.mark_dirty(1);
-        assert!(matches!(
-            fs.snapshot(&HashSet::new()),
-            Err(StoreError::TooLarge(_))
-        ));
+        assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
     }
 
     /// Names and symlink targets are stored as UTF-8 strings: other bytes are
@@ -2112,52 +1546,17 @@ mod tests {
         let mut fs = TreeFilesystem::empty(1000, 1000);
         let bad = OsStr::from_bytes(b"a\xff");
         // a name that a lossy conversion of `bad` would collide with
-        fs.op_create(1, OsStr::new("a\u{fffd}"), 0o644, 0, 1000, 1000)
-            .unwrap();
+        fs.op_create(1, OsStr::new("a\u{fffd}"), 0o644, 0, 1000, 1000).unwrap();
         assert_eq!(fs.op_lookup(1, bad).map(|_| ()), Err(libc::ENOENT));
         assert_eq!(fs.find_child(1, bad), None);
-        assert_eq!(
-            fs.op_create(1, bad, 0o644, 0, 1000, 1000).map(|_| ()),
-            Err(libc::EINVAL)
-        );
-        assert_eq!(
-            fs.op_create(1, OsStr::from_bytes(b"b\xff"), 0o644, 0, 1000, 1000)
-                .map(|_| ()),
-            Err(libc::EINVAL)
-        );
-        assert_eq!(
-            fs.op_mkdir(1, OsStr::from_bytes(b"b\xff"), 0o755, 0, 1000, 1000)
-                .map(|_| ()),
-            Err(libc::EINVAL)
-        );
-        assert_eq!(
-            fs.op_symlink(1, OsStr::from_bytes(b"b\xff"), Path::new("t"), 1000, 1000)
-                .map(|_| ()),
-            Err(libc::EINVAL)
-        );
+        assert_eq!(fs.op_create(1, bad, 0o644, 0, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_create(1, OsStr::from_bytes(b"b\xff"), 0o644, 0, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_mkdir(1, OsStr::from_bytes(b"b\xff"), 0o755, 0, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_symlink(1, OsStr::from_bytes(b"b\xff"), Path::new("t"), 1000, 1000).map(|_| ()), Err(libc::EINVAL));
         let bad_target = Path::new(OsStr::from_bytes(b"t\xfe\xff"));
-        assert_eq!(
-            fs.op_symlink(1, OsStr::new("l"), bad_target, 1000, 1000)
-                .map(|_| ()),
-            Err(libc::EINVAL)
-        );
-        assert_eq!(
-            fs.op_rename(
-                1,
-                OsStr::new("a\u{fffd}"),
-                1,
-                OsStr::from_bytes(b"c\xff"),
-                1000,
-                1000
-            ),
-            Err(libc::EINVAL)
-        );
-        let names: Vec<String> = fs
-            .op_readdir(1, 2)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.3)
-            .collect();
+        assert_eq!(fs.op_symlink(1, OsStr::new("l"), bad_target, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_rename(1, OsStr::new("a\u{fffd}"), 1, OsStr::from_bytes(b"c\xff"), 1000, 1000), Err(libc::EINVAL));
+        let names: Vec<String> = fs.op_readdir(1, 2).unwrap().into_iter().map(|e| e.3).collect();
         assert_eq!(names, vec!["a\u{fffd}".to_string()]);
     }
 
