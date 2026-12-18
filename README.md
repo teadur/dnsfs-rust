@@ -95,7 +95,9 @@ Logging goes to stderr; set `RUST_LOG=info` (or `debug`) for more.
 deletes it at unmount. Another writable mount is refused while the lease is
 valid; `--force` takes it over. Every write carries the prerequisite "`_lock`
 is ours", so a mount that lost its lease cannot change the zone: it turns
-read-only (writes fail with `EROFS`).
+read-only (writes fail with `EROFS`). A renewal or commit that the server
+applied after the mount stopped waiting for its reply is recognised as the
+mount's own, not as a lost lease.
 
 **Flushing.** Changes are committed every `--flush-interval`, on `fsync`, when
 a file that was written is closed, and at unmount. If a commit fails (server
@@ -135,10 +137,6 @@ files, so you can merge by hand. It writes nothing to DNS.
   wait for the save to succeed or time out (tens of seconds). Other operations
   on the mount keep working meanwhile; the unsaved changes go out with the
   next successful save.
-- If the server stalls (rather than being down) and later applies a lease
-  renewal or save whose reply the mount had already given up on, the mount
-  can wrongly conclude its lease was taken: it turns read-only and writes the
-  unsaved changes to a recovery file, which the next mount applies.
 - A signal (Ctrl-C) during startup, before the mount is up, leaves the lease
   held until it expires; the next writable mount is refused until then (or use
   `--force`).

@@ -12,6 +12,7 @@ use std::time::Duration;
 use common::{client, reset_zone, ZONE};
 use dnsfs_rs::backend::{Access, Backend, CommitError, MountError, RootValue, State};
 use dnsfs_rs::dns::{Op, Update};
+use dnsfs_rs::lease::LockValue;
 use dnsfs_rs::recovery::{self, Applied, RecoveryFile};
 use dnsfs_rs::store::{
     chunk_data, decode_object, encode_object, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore,
@@ -400,7 +401,7 @@ fn recovery_after_lease_loss_keeps_uncommitted_uploads() {
 }
 
 /// A commit of `s1` whose outcome A never learned (simulated: the zone holds
-/// it, A only has it as `uncertain`).
+/// it, A only has it as `unconfirmed`).
 fn uncertain_setup(landed: bool) -> (Backend, Snapshot, RootValue) {
     reset_zone(&client());
     let (mut a, _, _) = rw(false);
@@ -414,7 +415,7 @@ fn uncertain_setup(landed: bool) -> (Backend, Snapshot, RootValue) {
     if landed {
         set_root_raw(&sent);
     }
-    a.uncertain = Some(sent.clone());
+    a.unconfirmed = vec![sent.clone()];
     (a, s1, sent)
 }
 
@@ -429,7 +430,7 @@ fn uncertain_commit_that_landed_is_adopted() {
     a.commit(&s2).unwrap();
     assert_eq!(root_in_zone(), Some(RootValue { root: s2.root.clone(), generation: 3 }));
     assert_eq!(a.committed, root_in_zone());
-    assert!(a.uncertain.is_none());
+    assert!(a.unconfirmed.is_empty());
     assert!(a.uncommitted.is_empty());
     assert_eq!(a.state, State::Writable);
     assert_ne!(sent.root, s2.root);
@@ -445,7 +446,7 @@ fn uncertain_commit_that_did_not_land_is_dropped() {
     let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
     a.commit(&s2).unwrap();
     assert_eq!(root_in_zone(), Some(RootValue { root: s2.root.clone(), generation: 2 }));
-    assert!(a.uncertain.is_none());
+    assert!(a.unconfirmed.is_empty());
     a.close().unwrap();
 }
 
@@ -460,6 +461,81 @@ fn uncertain_commit_with_foreign_root_is_lease_lost() {
     assert_eq!(a.state, State::LeaseLost);
     assert_eq!(root_in_zone(), Some(foreign));
     a.close().unwrap();
+}
+
+/// Write `_lock` directly (no prerequisite), as a late-applied update would.
+fn set_lock_raw(v: &LockValue) {
+    client()
+        .update(&Update {
+            prereqs: vec![],
+            ops: vec![
+                Op::DeleteRrset { name: "_lock".into() },
+                Op::AddTxt { name: "_lock".into(), value: v.to_txt(), ttl: 0 },
+            ],
+        })
+        .unwrap();
+}
+
+fn lock_in_zone() -> Option<LockValue> {
+    client().get_txt("_lock").unwrap().as_ref().and_then(LockValue::parse)
+}
+
+/// A renewal of ours that the server applied after we gave up on it leaves
+/// `_lock` with our holder and another expiry. Commit, GC, renewal and
+/// release adopt that value instead of declaring the lease lost.
+#[test]
+#[ignore]
+fn late_applied_renewal_is_adopted() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let late = |a: &Backend, extra: u64| {
+        let held = a.lease.clone().unwrap();
+        let v = LockValue { holder: held.holder, expires: held.expires + extra };
+        set_lock_raw(&v);
+        v
+    };
+
+    let v = late(&a, 100);
+    let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
+    a.commit(&s1).expect("commit adopts the late renewal");
+    assert_eq!(a.lease.as_ref(), Some(&v));
+    assert_eq!(a.state, State::Writable);
+    assert_eq!(root_in_zone().unwrap().root, s1.root);
+
+    // Objects already in the zone: the commit sends only the root update,
+    // which meets the stale lease first.
+    let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
+    upload_raw(&s2.new_blobs);
+    a.known.extend(s2.new_blobs.iter().map(|b| b.id.clone()));
+    let v = late(&a, 200);
+    a.commit(&s2).unwrap();
+    assert_eq!(a.lease.as_ref(), Some(&v), "the root update adopts it too");
+    assert_eq!(root_in_zone().unwrap().root, s2.root);
+    let v = late(&a, 300);
+    assert!(a.gc(&s2.reachable).unwrap() > 0, "GC adopts it and deletes the old tree");
+    assert_eq!(a.lease.as_ref(), Some(&v));
+
+    late(&a, 400);
+    a.renew_lease().expect("renewal adopts it, then renews");
+    assert_eq!(lock_in_zone(), a.lease);
+
+    late(&a, 500);
+    a.close().expect("release adopts it, then releases");
+    assert_eq!(lock_in_zone(), None);
+}
+
+/// `_lock` with another holder is still a lost lease, even after reconciling.
+#[test]
+#[ignore]
+fn foreign_lock_is_still_lease_lost() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    set_lock_raw(&LockValue { holder: "other:1:00".into(), expires: a.lease.as_ref().unwrap().expires });
+    let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
+    assert!(matches!(a.commit(&s1), Err(CommitError::LeaseLost)));
+    assert_eq!(a.state, State::LeaseLost);
+    assert!(matches!(a.renew_lease(), Err(CommitError::LeaseLost)));
+    reset_zone(&client());
 }
 
 /// Every blob reachable from `root`, looked up in `store` (panics if one is missing).

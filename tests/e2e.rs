@@ -518,11 +518,10 @@ fn server_down_at_unmount_writes_recovery_then_applied() {
 #[ignore]
 fn mount_stays_responsive_while_fsync_waits_on_dns() {
     let s = Scratch::new();
-    // A lease long enough that no renewal is due while BIND is paused: a
-    // renewal that times out here would still be applied once BIND resumes,
-    // and the mount does not yet recognise that late-applied value as its
-    // own lease (it would turn read-only).
-    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--flush-interval", "60s", "--lease", "300s"]));
+    // The default lease: a renewal falls inside the pause, times out, and is
+    // applied once BIND resumes; the mount must recognise that late value as
+    // its own lease rather than turn read-only.
+    let mut m = Mount::start(&s, mount_args("mnt", "state", &["--flush-interval", "60s"]));
     fs::write(m.p("old.txt"), b"committed").unwrap();
     // Declared before the switch so that, if an assertion fails, BIND is
     // unpaused before these files are closed.

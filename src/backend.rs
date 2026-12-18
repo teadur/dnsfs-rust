@@ -203,9 +203,11 @@ pub struct Backend {
     /// lease: recovery files must carry them (`recovery_file`). Kept on
     /// LeaseLost, cleared when a commit lands.
     pub uncommitted: HashMap<BlobId, Vec<u8>>,
-    /// A `_root` value we sent whose outcome is unknown (the update errored
-    /// and re-reading `_root` failed too). Settled before the next commit.
-    pub uncertain: Option<RootValue>,
+    /// `_root` values we sent whose outcome is unknown (the update errored).
+    /// The server may still apply one late, so a `_root` equal to one of
+    /// these is ours. Cleared once a commit is confirmed (older updates
+    /// required an older `_root` and can no longer apply).
+    pub unconfirmed: Vec<RootValue>,
     ttl: Duration,
 }
 
@@ -244,7 +246,7 @@ fn outcome_unknown(e: &DnsError) -> bool {
 }
 
 /// Attempts (and the pause before each retry) when re-reading `_root`/`_lock`
-/// to settle an uncertain commit.
+/// to reconcile with the zone after an unknown outcome or a failed prerequisite.
 const REREAD_BACKOFF: [Duration; 3] = [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(300)];
 
 fn get_txt_retrying(c: &DnsClient, name: &str) -> Result<Option<Txt>, DnsError> {
@@ -319,7 +321,7 @@ impl Backend {
             state: if matches!(access, Access::ReadOnly) { State::ReadOnly } else { State::Writable },
             zone: zone.to_string(),
             uncommitted: HashMap::new(),
-            uncertain: None,
+            unconfirmed: Vec::new(),
             ttl: lease_ttl,
         };
         let listed = b.list();
@@ -411,120 +413,157 @@ impl Backend {
         CommitError::LeaseLost
     }
 
-    /// The current `_root` and whether `_lock` is still ours (re-read with retries).
-    fn reread(&self) -> Result<(Option<RootValue>, bool), DnsError> {
-        let root = get_txt_retrying(&self.client, ROOT)?.as_ref().and_then(RootValue::parse);
-        let lock = get_txt_retrying(&self.client, LOCK)?.as_ref().and_then(LockValue::parse);
-        Ok((root, lock.is_some() && lock == self.lease))
-    }
-
-    /// Settle `uncertain` by looking at the zone. `_root` == the uncertain
-    /// value → that commit landed: adopt it as `committed`. `_root` still the
-    /// old committed value → it did not land. Anything else → someone else
-    /// wrote: LeaseLost. A read failure leaves `uncertain` set (Dns, retryable).
-    fn settle_uncertain(&mut self) -> Result<(), CommitError> {
-        let Some(sent) = self.uncertain.clone() else { return Ok(()) };
-        let (root, lock_ours) = self.reread().map_err(CommitError::Dns)?;
-        self.uncertain = None;
-        if root.as_ref() == Some(&sent) {
-            info!("earlier commit of generation {} did land", sent.generation);
-            self.committed = Some(sent);
-            self.uncommitted.clear();
-        } else if root != self.committed {
-            return Err(self.lease_lost());
+    /// Bring our view of `_lock` and `_root` in line with the zone after a
+    /// prerequisite failed.
+    ///
+    /// An update whose reply we gave up on (a timeout, a stalled server) may
+    /// still be applied later. Only we write `_lock` values with our holder
+    /// id, and only we write `_root` while we hold the lease, so:
+    /// - `_lock` with our holder: a late-applied renewal; adopt its value.
+    /// - `_root` equal to one of `unconfirmed`: a late-applied commit; adopt it.
+    ///
+    /// Anything else means another writer: `LeaseLost`. A failed re-read is
+    /// returned as a (retryable) DNS error and changes nothing.
+    fn reconcile(&mut self) -> Result<(), CommitError> {
+        let held = self.writable()?.clone();
+        let lock = get_txt_retrying(&self.client, LOCK).map_err(CommitError::Dns)?;
+        let root = get_txt_retrying(&self.client, ROOT).map_err(CommitError::Dns)?;
+        match lock.as_ref().and_then(LockValue::parse) {
+            Some(l) if l.holder == held.holder => {
+                if l != held {
+                    info!("a lease renewal applied late; the lease now runs until unix time {}", l.expires);
+                    self.lease = Some(l);
+                }
+            }
+            _ => return Err(self.lease_lost()),
         }
-        if !lock_ours {
-            return Err(self.lease_lost());
+        let root = root.as_ref().and_then(RootValue::parse);
+        if root != self.committed {
+            match root {
+                Some(r) if self.unconfirmed.contains(&r) => {
+                    info!("an earlier commit (generation {}) did land", r.generation);
+                    self.committed = Some(r);
+                    self.unconfirmed.clear();
+                    self.uncommitted.clear();
+                }
+                _ => return Err(self.lease_lost()),
+            }
         }
         Ok(())
     }
 
-    /// Upload `snap.new_blobs` that are not known to be in the zone, then
-    /// atomically replace `_root` (prerequisites: `_root` unchanged, lease held).
-    ///
-    /// A previous commit whose outcome stayed unknown (`uncertain`) is settled
-    /// first by re-reading `_root` and `_lock`, so it cannot cause a spurious
-    /// LeaseLost through a stale `_root` prerequisite.
-    pub fn commit(&mut self, snap: &Snapshot) -> Result<(), CommitError> {
-        self.writable()?;
-        self.settle_uncertain()?;
-        let held = self.writable()?.clone();
-        let lock = held_prereq(&held);
-
-        // 1. Objects. Only ids confirmed uploaded (Ok) are added to `known`;
-        //    on an unknown outcome a later retry re-uploads them (same name,
-        //    same content: harmless).
-        let mut seen = HashSet::new();
-        let blobs: Vec<&Blob> =
-            snap.new_blobs.iter().filter(|b| !self.known.contains(&b.id) && seen.insert(b.id.clone())).collect();
-        let ops: Vec<Op> = blobs.iter().map(|b| upload_op(b)).collect();
-        let mut done = 0;
-        for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&lock)) {
-            let n = batch.len();
-            match self.client.update(&Update { prereqs: vec![lock.clone()], ops: batch }) {
-                Ok(()) => {
-                    for b in &blobs[done..done + n] {
-                        self.known.insert(b.id.clone());
-                        self.uncommitted.insert(b.id.clone(), b.bytes.clone());
-                    }
-                    done += n;
+    /// Send an update whose prerequisites include our `_lock` value (`build`
+    /// makes it from the current lease). If a prerequisite fails, reconcile
+    /// once (a late-applied update of ours may explain it) and resend.
+    fn update_held(&mut self, build: impl Fn(Prereq) -> Update) -> Result<(), CommitError> {
+        let mut reconciled = false;
+        loop {
+            let lock = held_prereq(self.writable()?);
+            match self.client.update(&build(lock)) {
+                Ok(()) => return Ok(()),
+                Err(DnsError::PrereqFailed) if !reconciled => {
+                    self.reconcile()?;
+                    reconciled = true;
                 }
                 Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
                 Err(e) => return Err(CommitError::Dns(e)),
             }
         }
+    }
+
+    /// Upload `snap.new_blobs` that are not known to be in the zone, then
+    /// atomically replace `_root` (prerequisites: `_root` unchanged, lease held).
+    ///
+    /// Root updates whose outcome stayed unknown are kept in `unconfirmed`
+    /// (they may be applied late); a failed prerequisite is checked against
+    /// them and against our own late renewals before it counts as LeaseLost.
+    pub fn commit(&mut self, snap: &Snapshot) -> Result<(), CommitError> {
+        self.writable()?;
+
+        // 1. Objects. Only ids confirmed uploaded (Ok) are added to `known`;
+        //    on an unknown outcome a later retry re-uploads them (same name,
+        //    same content: harmless).
+        let mut seen = HashSet::new();
+        let blobs: Vec<Blob> = snap
+            .new_blobs
+            .iter()
+            .filter(|b| !self.known.contains(&b.id) && seen.insert(b.id.clone()))
+            .cloned()
+            .collect();
+        let ops: Vec<Op> = blobs.iter().map(upload_op).collect();
+        let sizing_lock = held_prereq(self.writable()?);
+        let mut done = 0;
+        for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&sizing_lock)) {
+            let n = batch.len();
+            self.update_held(|lock| Update { prereqs: vec![lock], ops: batch.clone() })?;
+            for b in &blobs[done..done + n] {
+                self.known.insert(b.id.clone());
+                self.uncommitted.insert(b.id.clone(), b.bytes.clone());
+            }
+            done += n;
+        }
 
         // 2. The commit pointer.
-        if self.committed.as_ref().is_some_and(|c| c.root == snap.root) {
-            // Nothing changed; anything uploaded is either part of the
-            // committed tree or garbage.
-            self.uncommitted.clear();
-            return Ok(());
-        }
-        let generation = self.committed.as_ref().map_or(1, |c| c.generation + 1);
-        let new = RootValue { root: snap.root.clone(), generation };
-        let root_prereq = match &self.committed {
-            Some(c) => Prereq::TxtEquals { name: ROOT.into(), value: c.to_txt() },
-            None => Prereq::Absent { name: ROOT.into() },
-        };
-        let u = Update {
-            prereqs: vec![root_prereq, lock],
-            ops: vec![
-                Op::DeleteRrset { name: ROOT.into() },
-                Op::AddTxt { name: ROOT.into(), value: new.to_txt(), ttl: ROOT_TTL },
-            ],
-        };
-        if abort_before_commit() {
-            std::process::abort();
-        }
-        match self.client.update(&u) {
-            Ok(()) => {}
-            Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
-            Err(e) if outcome_unknown(&e) => {
-                // The server may or may not have applied it: look.
-                match get_txt_retrying(&self.client, ROOT) {
-                    Ok(cur) => {
-                        let cur = cur.as_ref().and_then(RootValue::parse);
-                        if cur.as_ref() == Some(&new) {
+        let mut reconciled = false;
+        let new = loop {
+            if self.committed.as_ref().is_some_and(|c| c.root == snap.root) {
+                // Nothing changed (or a late-applied commit of this very tree
+                // was adopted); anything uploaded is part of it or garbage.
+                self.uncommitted.clear();
+                self.unconfirmed.clear();
+                return Ok(());
+            }
+            let generation = self.committed.as_ref().map_or(1, |c| c.generation + 1);
+            let new = RootValue { root: snap.root.clone(), generation };
+            let root_prereq = match &self.committed {
+                Some(c) => Prereq::TxtEquals { name: ROOT.into(), value: c.to_txt() },
+                None => Prereq::Absent { name: ROOT.into() },
+            };
+            let u = Update {
+                prereqs: vec![root_prereq, held_prereq(self.writable()?)],
+                ops: vec![
+                    Op::DeleteRrset { name: ROOT.into() },
+                    Op::AddTxt { name: ROOT.into(), value: new.to_txt(), ttl: ROOT_TTL },
+                ],
+            };
+            if abort_before_commit() {
+                std::process::abort();
+            }
+            match self.client.update(&u) {
+                Ok(()) => break new,
+                Err(DnsError::PrereqFailed) if !reconciled => {
+                    self.reconcile()?;
+                    reconciled = true;
+                }
+                Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
+                Err(e) if outcome_unknown(&e) => {
+                    // The server may have applied it, or may still apply it
+                    // later: remember it until a commit is confirmed.
+                    self.unconfirmed.push(new.clone());
+                    match get_txt_retrying(&self.client, ROOT) {
+                        Ok(cur) if cur.as_ref().and_then(RootValue::parse).as_ref() == Some(&new) => {
                             info!("commit outcome was unknown ({e}) but _root shows it landed");
-                        } else if cur == self.committed {
+                            break new;
+                        }
+                        Ok(cur) if cur.as_ref().and_then(RootValue::parse) == self.committed => {
                             return Err(CommitError::Dns(e));
-                        } else {
-                            return Err(self.lease_lost());
+                        }
+                        // Perhaps an earlier unconfirmed commit landed late.
+                        Ok(_) => return Err(self.reconcile().err().unwrap_or(CommitError::Dns(e))),
+                        Err(re) => {
+                            warn!("re-reading _root after an uncertain commit failed: {re}");
+                            return Err(CommitError::Dns(e));
                         }
                     }
-                    // Still unknown: remember, and settle before the next commit.
-                    Err(re) => {
-                        warn!("re-reading _root after an uncertain commit failed: {re}");
-                        self.uncertain = Some(new);
-                        return Err(CommitError::Dns(e));
-                    }
                 }
+                Err(e) => return Err(CommitError::Dns(e)),
             }
-            Err(e) => return Err(CommitError::Dns(e)),
-        }
+        };
         self.committed = Some(new);
         self.uncommitted.clear();
+        // Older unconfirmed updates required an older `_root`: they can no
+        // longer be applied.
+        self.unconfirmed.clear();
         Ok(())
     }
 
@@ -567,46 +606,61 @@ impl Backend {
     /// records deleted.
     pub fn gc(&mut self, reachable: &HashSet<BlobId>) -> Result<usize, CommitError> {
         let held = self.writable()?.clone();
-        if self.uncertain.is_some() {
-            // We do not know which root is committed, so we cannot know
-            // whether `reachable` covers it. Skip until a commit settles it.
-            warn!("skipping GC: the outcome of the last commit is still unknown");
+        if !self.unconfirmed.is_empty() {
+            // A commit we sent may yet land, so we cannot know whether
+            // `reachable` covers the committed root. Skip until one confirms.
+            warn!("skipping GC: the outcome of an earlier commit is still unknown");
             return Ok(0);
         }
-        let lock = held_prereq(&held);
+        let sizing_lock = held_prereq(&held);
         let ids = gc_candidates(&self.known, reachable, self.committed.as_ref());
         if ids.is_empty() {
             return Ok(0);
         }
         let ops: Vec<Op> = ids.iter().map(|id| Op::DeleteRrset { name: record_name(id) }).collect();
+        let committed = self.committed.clone();
         let mut done = 0;
-        for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&lock)) {
+        let mut reconciled = false;
+        for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&sizing_lock)) {
             let n = batch.len();
-            let attempted = &ids[done..done + n];
-            match self.client.update(&Update { prereqs: vec![lock.clone()], ops: batch }) {
-                Ok(()) => {
-                    for id in attempted {
-                        self.known.remove(id);
-                    }
-                    done += n;
-                }
-                Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
-                Err(e) => {
-                    if outcome_unknown(&e) {
-                        // The deletes may or may not have happened. Keeping the
-                        // ids in `known` would be unsafe: if one of these blobs
-                        // becomes reachable again (same content written back),
-                        // snapshot() would skip uploading it because it is
-                        // "known", and we would commit a root referencing a
-                        // deleted record. So assume they are gone: worst case a
-                        // later commit re-uploads an object that still exists
-                        // (harmless), and a still-present record is left as
-                        // garbage until the next mount's GC sees it in AXFR.
-                        for id in attempted {
+            let attempted = ids[done..done + n].to_vec();
+            loop {
+                let lock = held_prereq(self.writable()?);
+                match self.client.update(&Update { prereqs: vec![lock], ops: batch.clone() }) {
+                    Ok(()) => {
+                        for id in &attempted {
                             self.known.remove(id);
                         }
+                        done += n;
+                        break;
                     }
-                    return Err(CommitError::Dns(e));
+                    Err(DnsError::PrereqFailed) if !reconciled => {
+                        // Perhaps a renewal of ours applied late.
+                        self.reconcile()?;
+                        reconciled = true;
+                        if self.committed != committed {
+                            warn!("stopping GC: the committed root changed");
+                            return Ok(done);
+                        }
+                    }
+                    Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
+                    Err(e) => {
+                        if outcome_unknown(&e) {
+                            // The deletes may or may not have happened. Keeping the
+                            // ids in `known` would be unsafe: if one of these blobs
+                            // becomes reachable again (same content written back),
+                            // snapshot() would skip uploading it because it is
+                            // "known", and we would commit a root referencing a
+                            // deleted record. So assume they are gone: worst case a
+                            // later commit re-uploads an object that still exists
+                            // (harmless), and a still-present record is left as
+                            // garbage until the next mount's GC sees it in AXFR.
+                            for id in &attempted {
+                                self.known.remove(id);
+                            }
+                        }
+                        return Err(CommitError::Dns(e));
+                    }
                 }
             }
         }
@@ -616,23 +670,38 @@ impl Backend {
         Ok(done)
     }
 
-    /// Extend the lease. Lost → the backend turns read-only (`LeaseLost`).
+    /// Extend the lease. If `_lock` no longer matches, a renewal of ours that
+    /// applied late is adopted (and renewed); otherwise the lease is lost and
+    /// the backend turns read-only (`LeaseLost`).
     pub fn renew_lease(&mut self) -> Result<(), CommitError> {
-        let held = self.writable()?.clone();
-        match lease::renew(&self.client, &held, self.ttl) {
-            Ok(v) => {
-                self.lease = Some(v);
-                Ok(())
+        let mut reconciled = false;
+        loop {
+            let held = self.writable()?.clone();
+            match lease::renew(&self.client, &held, self.ttl) {
+                Ok(v) => {
+                    self.lease = Some(v);
+                    return Ok(());
+                }
+                Err(LeaseError::Dns(e)) => return Err(CommitError::Dns(e)),
+                Err(_) if !reconciled => {
+                    self.reconcile()?;
+                    reconciled = true;
+                }
+                Err(_) => return Err(self.lease_lost()),
             }
-            Err(LeaseError::Dns(e)) => Err(CommitError::Dns(e)),
-            Err(_) => Err(self.lease_lost()),
         }
     }
 
     /// Release the lease, if held. The backend is read-only afterwards.
     pub fn close(&mut self) -> Result<(), CommitError> {
         let Some(held) = self.lease.clone() else { return Ok(()) };
-        let r = lease::release(&self.client, &held);
+        let mut r = lease::release(&self.client, &held);
+        if matches!(r, Err(LeaseError::Lost)) && self.state == State::Writable && self.reconcile().is_ok() {
+            // A renewal of ours applied late: release the value it left.
+            if let Some(held) = self.lease.clone() {
+                r = lease::release(&self.client, &held);
+            }
+        }
         match r {
             Ok(()) => {
                 self.lease = None;
@@ -705,7 +774,7 @@ mod tests {
             state: State::LeaseLost,
             zone: "fs.test.".into(),
             uncommitted: HashMap::new(),
-            uncertain: None,
+            unconfirmed: Vec::new(),
             ttl: Duration::from_secs(60),
         }
     }

@@ -129,8 +129,13 @@ encoded without the object limit, so unsaved work is kept even if a limit is mis
   expiry, prerequisite "`_lock` equals our current value".
 - **Every commit** carries the prerequisite "`_lock` equals our value" alongside the
   `_root` check, in the same message, so a commit can never land after the lease is lost.
-- **Lost lease** (renew/commit prerequisite fails, or renewals keep failing until our own
-  expiry passes): the mount turns read-only (writes return `EROFS`), and any unsaved
+- **Late-applied updates.** A server may apply an update after the client gave up on
+  its reply (timeout, stalled server). When a prerequisite fails, the mount re-reads
+  `_lock` and `_root` once: a `_lock` with our holder id is a late renewal of ours, and a
+  `_root` equal to a root update of ours whose outcome stayed unknown is a late commit;
+  both are adopted and the update is resent. Anything else is a lost lease.
+- **Lost lease** (renew/commit prerequisite fails and the re-read shows another writer,
+  or renewals keep failing until our own expiry passes): the mount turns read-only (writes return `EROFS`), and any unsaved
   changes go to the recovery file (below). Never overwrite.
 - **Release** at unmount after the final flush: delete `_lock` with prerequisite
   "equals our value".
