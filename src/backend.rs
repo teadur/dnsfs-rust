@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -261,6 +262,15 @@ fn get_txt_retrying(c: &DnsClient, name: &str) -> Result<Option<Txt>, DnsError> 
     Err(last.expect("at least one attempt"))
 }
 
+/// Test hook (end-to-end tests only, not a user feature): with
+/// `DNSFS_TEST_ABORT_BEFORE_COMMIT=1` in the environment, `commit` aborts the
+/// process after every upload batch succeeded and before the `_root` swap, to
+/// simulate a crash between upload and commit. Read once per process.
+fn abort_before_commit() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("DNSFS_TEST_ABORT_BEFORE_COMMIT").is_some_and(|v| v == "1"))
+}
+
 impl Backend {
     /// AXFR the zone, take the lease (read-write), create an empty root if
     /// `_root` is absent (read-write only), and return the committed root
@@ -438,6 +448,9 @@ impl Backend {
                 Op::AddTxt { name: ROOT.into(), value: new.to_txt(), ttl: ROOT_TTL },
             ],
         };
+        if abort_before_commit() {
+            std::process::abort();
+        }
         match self.client.update(&u) {
             Ok(()) => {}
             Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
