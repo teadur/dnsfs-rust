@@ -403,8 +403,9 @@ impl TreeFilesystem {
     }
 
     /// Child of directory `parent` called `name`.
+    /// Names are UTF-8, so a non-UTF-8 `name` matches nothing.
     pub fn find_child(&self, parent: u64, name: &OsStr) -> Option<u64> {
-        let name = name.to_string_lossy();
+        let name = name.to_str()?;
         self.get_inode(parent)?
             .contents()
             .iter()
@@ -465,8 +466,9 @@ impl TreeFilesystem {
         }
     }
 
+    /// EINVAL for names that are not UTF-8 (objects store names as strings).
     fn check_new_name(&self, parent: u64, name: &OsStr) -> Result<(), c_int> {
-        let s = name.to_string_lossy();
+        let s = name.to_str().ok_or(EINVAL)?;
         if s.is_empty() || s == "." || s == ".." || s.contains('/') {
             return Err(EINVAL);
         }
@@ -502,7 +504,7 @@ impl TreeFilesystem {
     fn make_node(&mut self, parent: u64, name: &OsStr, kind: FileType, perm: u16, uid: u32, gid: u32, data: &[u8]) -> Result<FileAttr, c_int> {
         let parent_path = self.writable_dir(parent, uid, gid)?;
         self.check_new_name(parent, name)?;
-        self.check_dir_room(parent, &name.to_string_lossy(), &[])?;
+        self.check_dir_room(parent, name.to_str().ok_or(EINVAL)?, &[])?;
         let path = Path::new(&parent_path).join(name).to_string_lossy().to_string();
         let ino = self.insert_new(path, kind, perm, uid, gid, parent, data);
         self.touch(parent);
@@ -732,6 +734,9 @@ impl TreeFilesystem {
         if target.len() > SYMLINK_MAX {
             return Err(ENAMETOOLONG);
         }
+        if std::str::from_utf8(target).is_err() {
+            return Err(EINVAL);
+        }
         self.make_node(parent, name, FileType::Symlink, 0o777, uid, gid, target)
     }
 
@@ -815,7 +820,7 @@ impl TreeFilesystem {
         self.writable_dir(parent, uid, gid)?;
         let new_parent_path = self.writable_dir(new_parent, uid, gid)?;
         let src = self.find_child(parent, name).ok_or(ENOENT)?;
-        let new_s = new_name.to_string_lossy();
+        let new_s = new_name.to_str().ok_or(EINVAL)?;
         if new_s.is_empty() || new_s == "." || new_s == ".." || new_s.contains('/') {
             return Err(EINVAL);
         }
@@ -828,7 +833,7 @@ impl TreeFilesystem {
         }
         let existing = self.find_child(new_parent, new_name);
         let replacing: Vec<u64> = existing.into_iter().chain((parent == new_parent).then_some(src)).collect();
-        self.check_dir_room(new_parent, &new_s, &replacing)?;
+        self.check_dir_room(new_parent, new_s, &replacing)?;
         if let Some(dst) = existing {
             if dst == src {
                 return Ok(());
@@ -1499,6 +1504,28 @@ mod tests {
         // and the capped snapshot still refuses it afterwards
         fs.mark_dirty(1);
         assert!(matches!(fs.snapshot(&HashSet::new()), Err(StoreError::TooLarge(_))));
+    }
+
+    /// Names and symlink targets are stored as UTF-8 strings: other bytes are
+    /// refused (EINVAL) instead of being stored lossily.
+    #[test]
+    fn non_utf8_names_and_targets_are_einval() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let bad = OsStr::from_bytes(b"a\xff");
+        // a name that a lossy conversion of `bad` would collide with
+        fs.op_create(1, OsStr::new("a\u{fffd}"), 0o644, 0, 1000, 1000).unwrap();
+        assert_eq!(fs.op_lookup(1, bad).map(|_| ()), Err(libc::ENOENT));
+        assert_eq!(fs.find_child(1, bad), None);
+        assert_eq!(fs.op_create(1, bad, 0o644, 0, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_create(1, OsStr::from_bytes(b"b\xff"), 0o644, 0, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_mkdir(1, OsStr::from_bytes(b"b\xff"), 0o755, 0, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_symlink(1, OsStr::from_bytes(b"b\xff"), Path::new("t"), 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        let bad_target = Path::new(OsStr::from_bytes(b"t\xfe\xff"));
+        assert_eq!(fs.op_symlink(1, OsStr::new("l"), bad_target, 1000, 1000).map(|_| ()), Err(libc::EINVAL));
+        assert_eq!(fs.op_rename(1, OsStr::new("a\u{fffd}"), 1, OsStr::from_bytes(b"c\xff"), 1000, 1000), Err(libc::EINVAL));
+        let names: Vec<String> = fs.op_readdir(1, 2).unwrap().into_iter().map(|e| e.3).collect();
+        assert_eq!(names, vec!["a\u{fffd}".to_string()]);
     }
 
     #[test]
