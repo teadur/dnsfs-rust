@@ -467,10 +467,15 @@ fn mount_stays_responsive_while_fsync_waits_on_dns() {
 
     let paused = Paused::new();
     let path = m.p("synced.txt");
+    let mut f = fs::File::create(&path).unwrap();
+    f.write_all(b"fsync while the server is down").unwrap();
+    // A second descriptor for the same open file (same FUSE file handle),
+    // closed after the fsync has failed. The syncer hands `f` back so that
+    // the two closes happen in a known order.
+    let dup = f.try_clone().unwrap();
     let syncer = std::thread::spawn(move || {
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(b"fsync while the server is down").unwrap();
-        f.sync_all()
+        let r = f.sync_all();
+        (r, f)
     });
     sleep(Duration::from_millis(1500)); // the fsync is waiting on DNS; kernel caches expired
     assert!(!syncer.is_finished(), "fsync should be waiting on the paused server");
@@ -484,9 +489,18 @@ fn mount_stays_responsive_while_fsync_waits_on_dns() {
     assert!(names.iter().any(|n| n == "old.txt"), "{names:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "mount stalled behind the fsync: {:?}", t.elapsed());
 
+    // Still paused: the fsync times out with EIO, and closing the file after
+    // that failed fsync must not report success for the uncommitted data.
+    let close = |f: fs::File| {
+        let rc = unsafe { libc::close(std::os::fd::IntoRawFd::into_raw_fd(f)) };
+        (rc, if rc == 0 { None } else { std::io::Error::last_os_error().raw_os_error() })
+    };
+    let (r, f) = syncer.join().unwrap();
+    assert_eq!(r.as_ref().map_err(|e| e.raw_os_error()), Err(Some(libc::EIO)), "{r:?}");
+    assert_eq!(close(f), (-1, Some(libc::EIO)), "close after a failed fsync must fail too");
+    // ...and so must a close of another descriptor after that failed close.
+    assert_eq!(close(dup), (-1, Some(libc::EIO)), "a failed close must not clear the next one");
     drop(paused);
-    let r = syncer.join().unwrap();
-    assert!(r.is_ok() || r.as_ref().unwrap_err().raw_os_error() == Some(libc::EIO), "{r:?}");
     drop(meanwhile);
     assert_exit(m.unmount(EXIT_TIMEOUT), 0, &m);
 

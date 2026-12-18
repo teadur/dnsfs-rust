@@ -22,7 +22,10 @@
 //! on `close` hand their reply to a flush worker instead of committing
 //! inline; requests queued while a flush runs share the next one.
 //!
-//! The lease thread's renewal waits for a running flush (both need `dns`).
+//! The lease thread's renewal waits for a running flush (both need `dns`),
+//! but goes ahead of flushes that have not started: it raises
+//! `renewal_waiting`, and `flush_now` holds back while that is set (the mutex
+//! itself is not fair, so back-to-back flushes could otherwise starve it).
 //! Flushes are bounded by the DNS timeouts per batch, so with the default
 //! lease (60 s, renewed every 20 s) this leaves a wide margin; a renewal that
 //! cannot get through before our own expiry turns the mount read-only
@@ -157,6 +160,8 @@ impl DnsState {
 pub struct Shared {
     fs: Mutex<FsState>,
     dns: Mutex<DnsState>,
+    /// The lease thread wants `dns`; flushes that have not started wait.
+    renewal_waiting: AtomicBool,
 }
 
 impl Shared {
@@ -171,6 +176,7 @@ impl Shared {
                 recovery_written: None,
                 destroyed: false,
             }),
+            renewal_waiting: AtomicBool::new(false),
         }
     }
 
@@ -235,6 +241,9 @@ impl fmt::Display for FlushError {
 /// The tree lock is held only for the snapshot and to record the outcome;
 /// the DNS calls run with just the DNS lock held.
 pub fn flush_now(shared: &Shared) -> Result<(), FlushError> {
+    while shared.renewal_waiting.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(1));
+    }
     let mut d = shared.dns();
     let snap = {
         let mut f = shared.fs();
@@ -326,7 +335,9 @@ fn flush_timer(shared: Arc<Shared>, stop: Arc<AtomicBool>, interval: Duration) {
 /// renewal) turn read-only and save unsaved changes. Returns false once the
 /// lease is gone for good.
 fn lease_tick(shared: &Shared) -> bool {
+    shared.renewal_waiting.store(true, Ordering::SeqCst);
     let mut d = shared.dns();
+    shared.renewal_waiting.store(false, Ordering::SeqCst);
     let keep = match d.backend.state {
         State::Writable => match d.backend.renew_lease() {
             Ok(()) => {
@@ -375,12 +386,20 @@ fn lease_keeper(shared: Arc<Shared>, stop: Arc<AtomicBool>, every: Duration) {
 struct FlushJob {
     reply: ReplyEmpty,
     what: &'static str,
+    /// For a close: the file handle taken off `written` when it was queued.
+    fh: Option<u64>,
 }
 
-fn answer(job: FlushJob, r: &Result<(), FlushError>) {
+/// Reply to `job` with the outcome `r`. A close whose flush failed puts its
+/// handle back on `written` first, so a later close of the same open file
+/// (another descriptor) flushes again instead of reporting success.
+fn answer(shared: &Shared, job: FlushJob, r: &Result<(), FlushError>) {
     match r {
         Ok(()) => job.reply.ok(),
         Err(e) => {
+            if let Some(fh) = job.fh {
+                shared.fs().written.insert(fh);
+            }
             warn!("{} failed: {e}", job.what);
             job.reply.error(e.errno())
         }
@@ -395,7 +414,7 @@ fn flush_worker(shared: Arc<Shared>, rx: Receiver<FlushJob>) {
         let jobs: Vec<FlushJob> = std::iter::once(first).chain(rx.try_iter()).collect();
         let r = flush_now(&shared);
         for job in jobs {
-            answer(job, &r);
+            answer(&shared, job, &r);
         }
     }
 }
@@ -441,8 +460,8 @@ impl DnsFs {
     }
 
     /// Hand a flush to the worker; if it is gone, flush here.
-    fn queue_flush(&self, reply: ReplyEmpty, what: &'static str) {
-        let job = FlushJob { reply, what };
+    fn queue_flush(&self, reply: ReplyEmpty, what: &'static str, fh: Option<u64>) {
+        let job = FlushJob { reply, what, fh };
         let job = match &self.flush_tx {
             Some(tx) => match tx.send(job) {
                 Ok(()) => return,
@@ -450,7 +469,7 @@ impl DnsFs {
             },
             None => job,
         };
-        answer(job, &flush_now(&self.shared));
+        answer(&self.shared, job, &flush_now(&self.shared));
     }
 
     fn stop_thread(flag: &AtomicBool, handle: Option<JoinHandle<()>>) {
@@ -604,16 +623,18 @@ impl Filesystem for DnsFs {
         if !self.fs().written.remove(&fh) {
             return reply.ok();
         }
-        self.queue_flush(reply, "flush on close");
+        self.queue_flush(reply, "flush on close", Some(fh));
     }
 
-    fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        self.fs().written.remove(&fh);
-        self.queue_flush(reply, "fsync");
+    fn fsync(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        // `fh` stays in `written`: if this fsync fails, closing the file must
+        // flush (and fail) again rather than report success. After a
+        // successful fsync that flush finds a clean tree and returns at once.
+        self.queue_flush(reply, "fsync", None);
     }
 
     fn fsyncdir(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        self.queue_flush(reply, "fsync on a directory");
+        self.queue_flush(reply, "fsync on a directory", None);
     }
 
     fn release(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _flags: i32, _lock_owner: Option<u64>, _flush: bool, reply: ReplyEmpty) {
@@ -1018,6 +1039,94 @@ mod tests {
         let ro = mount(true, false, dir.path());
         assert_eq!(read_file(&ro.fs().tree, &["before"]).unwrap(), b"queued for commit");
         assert_eq!(read_file(&ro.fs().tree, &["during"]).unwrap(), b"written while the commit stalls");
+    }
+
+    /// A TCP proxy to the test server that holds every connection for
+    /// `delay` before forwarding it. Returns its address.
+    fn slow_proxy(delay: Duration) -> String {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { return };
+                thread::spawn(move || {
+                    thread::sleep(delay);
+                    let Ok(mut s) = TcpStream::connect(SERVER) else { return };
+                    let (mut c2, mut s2) = (c.try_clone().unwrap(), s.try_clone().unwrap());
+                    let up = thread::spawn(move || {
+                        let _ = std::io::copy(&mut c2, &mut s2);
+                        let _ = s2.shutdown(Shutdown::Write);
+                    });
+                    let _ = std::io::copy(&mut s, &mut c);
+                    let _ = c.shutdown(Shutdown::Both);
+                    let _ = up.join();
+                });
+            }
+        });
+        addr
+    }
+
+    /// A commit that succeeds while the tree changes underneath it: the
+    /// change made during the commit is not part of it, so the tree stays
+    /// unsaved and the next flush commits it.
+    #[test]
+    #[ignore]
+    fn change_during_successful_commit_goes_out_next() {
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let sh = Arc::new(mount(false, false, dir.path()));
+        write_file(&mut sh.fs().tree, 1, "before", b"in the first commit");
+        let good = std::mem::replace(&mut sh.dns().backend.client, client_for(&slow_proxy(Duration::from_millis(400))));
+
+        let flusher = {
+            let sh = sh.clone();
+            thread::spawn(move || flush_now(&sh).map_err(|e| e.errno()))
+        };
+        let started = Instant::now();
+        while sh.dns.try_lock().is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(5), "flush did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100)); // inside the delayed commit
+        write_file(&mut sh.fs().tree, 1, "during", b"after the snapshot");
+        assert!(!flusher.is_finished(), "the commit should still be in flight");
+
+        assert_eq!(flusher.join().unwrap(), Ok(()));
+        assert!(sh.fs().unsaved(), "a change made during a successful commit must stay unsaved");
+        {
+            let ro = mount(true, false, dir.path());
+            assert!(read_file(&ro.fs().tree, &["before"]).is_some());
+            assert!(read_file(&ro.fs().tree, &["during"]).is_none(), "not part of the first commit");
+        }
+        sh.dns().backend.client = good;
+        flush_now(&sh).unwrap();
+        assert!(!sh.fs().unsaved());
+        sh.dns().backend.close().unwrap();
+        let ro = mount(true, false, dir.path());
+        assert_eq!(read_file(&ro.fs().tree, &["during"]).unwrap(), b"after the snapshot");
+    }
+
+    /// A waiting lease renewal goes ahead of flushes that have not started.
+    #[test]
+    #[ignore]
+    fn flush_holds_back_while_renewal_waits() {
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let sh = Arc::new(mount(false, false, dir.path()));
+        write_file(&mut sh.fs().tree, 1, "f", b"x");
+        sh.renewal_waiting.store(true, Ordering::SeqCst);
+        let flusher = {
+            let sh = sh.clone();
+            thread::spawn(move || flush_now(&sh).map_err(|e| e.errno()))
+        };
+        thread::sleep(Duration::from_millis(300));
+        assert!(!flusher.is_finished(), "flush must wait for the renewal");
+        assert!(sh.fs().unsaved(), "no snapshot taken yet");
+        assert!(lease_tick(&sh), "the renewal gets through");
+        assert_eq!(flusher.join().unwrap(), Ok(()));
+        assert!(!sh.fs().unsaved());
+        sh.dns().backend.close().unwrap();
     }
 
     #[test]
