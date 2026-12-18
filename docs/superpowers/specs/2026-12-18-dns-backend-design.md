@@ -109,7 +109,7 @@ backends and readability with `dig` (README already promises base64).
 
 Size limits that fall out of this: an inode object must fit in one RR (at most
 64000 bytes, leaving room for the prerequisite and TSIG in the message), so a
-file can have at most ~1,900 chunks (~15 MB), and a directory roughly a thousand
+file can have at most 1,813 chunks (~14.8 MB), and a directory roughly a thousand
 entries depending on name length. The write/truncate or create/rename that would
 exceed them fails with `EFBIG`/`ENOSPC` (so no snapshot ever becomes uncommittable);
 symlink targets are limited to 4096 bytes (`ENAMETOOLONG`). Recovery files are
