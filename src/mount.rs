@@ -646,9 +646,10 @@ pub fn prepare(backend: &mut Backend, mut root: Hash, mut store: BlobStore, reco
                     // Never serve (and later commit) the pre-recovery tree: an
                     // uncertain apply commit would be settled by the first
                     // flush and then overwritten, reverting the recovered changes.
+                    let p = path.display();
                     let msg = format!(
-                        "recovery file {} could not be applied: {e}; it is kept, retry the mount",
-                        path.display()
+                        "recovery file {p} could not be applied: {e}; the file is kept at {p}; retry the mount, \
+                         or inspect it with `dnsfs-rs recover {p} <dir>`"
                     );
                     error!("{msg}");
                     return Err(msg);
@@ -1025,7 +1026,8 @@ mod tests {
         let r = open_and_prepare(client(), ZONE, Access::ReadWrite { force: false }, LEASE, dir.path().to_path_buf());
         let err = r.err().expect("mount must be refused");
         assert!(err.contains(&path.display().to_string()), "message names the file: {err}");
-        assert!(err.contains("it is kept, retry the mount"), "{err}");
+        let p = path.display();
+        assert!(err.contains(&format!("the file is kept at {p}; retry the mount, or inspect it with `dnsfs-rs recover {p} <dir>`")), "{err}");
         assert!(path.exists(), "recovery file stays");
         assert_eq!(recovery::pending(dir.path(), ZONE).as_deref(), Some(path.as_path()));
         assert!(client().get_txt("_lock").unwrap().is_none(), "lease released");
