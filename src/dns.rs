@@ -29,10 +29,11 @@ const TSIG_FUDGE: u16 = 300;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest DNS message that fits the TCP length prefix.
 const MAX_MESSAGE: usize = 65535;
-/// Bytes `estimate_wire_size` reserves per update message for the header,
-/// the zone section and the TSIG RR (each at most ~530 bytes with 255-byte
-/// zone and key names).
-const MESSAGE_OVERHEAD: usize = 1024;
+/// Bytes `estimate_wire_size` reserves per update message, besides the zone
+/// name, for the header (12), the zone section's type and class (4) and the
+/// TSIG RR (key name up to 255, RR header 10, RDATA about 110 with a 64-byte
+/// MAC).
+const MESSAGE_OVERHEAD: usize = 512;
 
 /// A TSIG key. `Debug` never shows the secret.
 #[derive(Clone)]
@@ -341,7 +342,7 @@ impl DnsClient {
             // The verifier chains each message to the previous MAC (RFC 8945
             // 5.3.1). It cannot fold unsigned intermediate messages into the
             // digest, so every message must be signed; BIND signs them all.
-            let resp = self.receive(&mut stream, id, &mut verifier)?;
+            let (resp, _) = self.receive(&mut stream, id, &mut verifier)?;
             let rc = resp.metadata.response_code;
             if rc != ResponseCode::NoError {
                 return Err(DnsError::Rcode(rc));
@@ -350,6 +351,9 @@ impl DnsClient {
                 return Err(proto("empty AXFR message"));
             }
             for r in &resp.answers {
+                if soas == 2 {
+                    return Err(proto("AXFR has records after the closing SOA"));
+                }
                 if first && r.record_type() != RecordType::SOA {
                     return Err(proto("AXFR does not start with SOA"));
                 }
@@ -369,10 +373,14 @@ impl DnsClient {
     }
 
     /// Apply an RFC 2136 update atomically.
+    ///
+    /// An `Io` error (e.g. a read timeout) after the request was sent means
+    /// the outcome is unknown: the server may or may not have applied the
+    /// update. Callers must re-read the zone state before deciding what to do.
     pub fn update(&self, u: &Update) -> Result<(), DnsError> {
         let msg = self.update_message(u)?;
         let (mut stream, id, mut verifier) = self.send(msg)?;
-        let resp = self.receive(&mut stream, id, &mut verifier)?;
+        let (resp, _) = self.receive(&mut stream, id, &mut verifier)?;
         match resp.metadata.response_code {
             ResponseCode::NoError => Ok(()),
             ResponseCode::YXRRSet | ResponseCode::NXRRSet | ResponseCode::YXDomain | ResponseCode::NXDomain => {
@@ -388,9 +396,14 @@ impl DnsClient {
         let mut msg = Message::new(rand::random(), MessageType::Query, OpCode::Query);
         msg.add_query(self.query(abs.clone(), RecordType::TXT));
         let (mut stream, id, mut verifier) = self.send(msg)?;
-        let resp = self.receive(&mut stream, id, &mut verifier)?;
+        let (resp, verified) = self.receive(&mut stream, id, &mut verifier)?;
         match resp.metadata.response_code {
+            // `receive` only lets NOERROR through verified.
             ResponseCode::NoError => {}
+            // "Absent" is a successful answer: it must be authenticated too.
+            ResponseCode::NXDomain if !verified => {
+                return Err(DnsError::Tsig("response is not signed (NXDOMAIN)".into()))
+            }
             ResponseCode::NXDomain => return Ok(None),
             rc => return Err(DnsError::Rcode(rc)),
         }
@@ -482,8 +495,15 @@ impl DnsClient {
     }
 
     /// Read one response and authenticate it. Returns the message whatever
-    /// its rcode; the caller interprets the rcode.
-    fn receive(&self, stream: &mut TcpStream, id: u16, verifier: &mut TSigVerifier) -> Result<Message, DnsError> {
+    /// its rcode, and whether its TSIG was verified. A NOERROR response is
+    /// always verified; an error response may come back unsigned (the caller
+    /// interprets the rcode and must not treat it as a successful answer).
+    fn receive(
+        &self,
+        stream: &mut TcpStream,
+        id: u16,
+        verifier: &mut TSigVerifier,
+    ) -> Result<(Message, bool), DnsError> {
         let mut len = [0u8; 2];
         stream.read_exact(&mut len)?;
         let mut bytes = vec![0u8; u16::from_be_bytes(len) as usize];
@@ -494,7 +514,7 @@ impl DnsClient {
             return Err(proto("response does not match the request ID"));
         }
         let rc = msg.metadata.response_code;
-        match msg.signature() {
+        let verified = match msg.signature() {
             // The server rejected our signature; such responses are unsigned
             // (BADSIG/BADKEY) or cannot be trusted further anyway.
             Some(sig) if sig.data.error.is_some() => {
@@ -503,12 +523,13 @@ impl DnsClient {
             }
             Some(_) => {
                 verifier.verify(&bytes).map_err(|e| DnsError::Tsig(e.to_string()))?;
+                true
             }
             // An unsigned error response (e.g. NOTAUTH): report the rcode.
-            None if rc != ResponseCode::NoError => {}
+            None if rc != ResponseCode::NoError => false,
             None => return Err(DnsError::Tsig("response is not signed".into())),
-        }
-        Ok(msg)
+        };
+        Ok((msg, verified))
     }
 
     /// Absolute name for a relative one (`@` is the apex). Lowercases; rejects
@@ -577,36 +598,74 @@ fn txt_value(t: &TXT) -> Txt {
     t.txt_data.iter().map(|s| s.to_vec()).collect()
 }
 
-/// Upper bound on the wire size of one op in an update message: owner name
-/// as its relative labels plus a compression pointer to the zone name, the
-/// fixed RR header and the RDATA.
-fn op_wire_size(op: &Op) -> usize {
-    let name_size = |rel: &str| if rel == "@" { 2 } else { rel.len() + 3 };
-    match op {
-        Op::AddTxt { name, value, .. } => {
-            let rdata = if value.is_empty() { 1 } else { value.iter().map(|s| 1 + s.len()).sum() };
-            name_size(name) + 10 + rdata
-        }
-        Op::DeleteRrset { name } => name_size(name) + 10,
+/// Wire length of the zone name (`255`, the maximum, if it does not parse).
+fn zone_wire_len(zone: &str) -> usize {
+    match Name::from_ascii(zone) {
+        Ok(n) => n.iter().map(|l| l.len() + 1).sum::<usize>() + 1,
+        Err(_) => 255,
     }
 }
 
-/// Estimated wire size of an update message carrying `ops` (no prerequisites).
-pub fn estimate_wire_size(ops: &[Op]) -> usize {
-    MESSAGE_OVERHEAD + ops.iter().map(op_wire_size).sum::<usize>()
+/// Upper bound on the wire length of an owner name, written in full: hickory
+/// compresses only the first 120 names of a message, so no compression is
+/// assumed. Relative labels take `rel.len() + 1` bytes, then the zone name.
+fn name_wire_len(rel: &str, zone_len: usize) -> usize {
+    if rel == "@" {
+        zone_len
+    } else {
+        rel.len() + 1 + zone_len
+    }
 }
 
-/// Split `ops` greedily, in order, into batches whose estimated message size
-/// is at most `max_wire`. An op too large for any batch goes alone.
-pub fn pack_ops(ops: Vec<Op>, max_wire: usize) -> Vec<Vec<Op>> {
+fn txt_wire_len(value: &Txt) -> usize {
+    if value.is_empty() {
+        1
+    } else {
+        value.iter().map(|s| 1 + s.len()).sum()
+    }
+}
+
+/// Upper bound on the wire size of one op: owner name, RR header
+/// (type, class, TTL, RDLENGTH = 10) and RDATA.
+fn op_wire_size(op: &Op, zone_len: usize) -> usize {
+    match op {
+        Op::AddTxt { name, value, .. } => name_wire_len(name, zone_len) + 10 + txt_wire_len(value),
+        Op::DeleteRrset { name } => name_wire_len(name, zone_len) + 10,
+    }
+}
+
+fn prereq_wire_size(p: &Prereq, zone_len: usize) -> usize {
+    match p {
+        Prereq::TxtEquals { name, value } => name_wire_len(name, zone_len) + 10 + txt_wire_len(value),
+        Prereq::Absent { name } => name_wire_len(name, zone_len) + 10,
+    }
+}
+
+/// Upper bound on the wire size of a signed update message for `zone`
+/// carrying `prereqs` and `ops`, whatever name compression is applied.
+pub fn estimate_wire_size(zone: &str, prereqs: &[Prereq], ops: &[Op]) -> usize {
+    let z = zone_wire_len(zone);
+    MESSAGE_OVERHEAD
+        + z
+        + prereqs.iter().map(|p| prereq_wire_size(p, z)).sum::<usize>()
+        + ops.iter().map(|o| op_wire_size(o, z)).sum::<usize>()
+}
+
+/// Split `ops` greedily, in order, into batches so that a message for `zone`
+/// carrying `prereqs` plus one batch is estimated at most `max_wire` bytes
+/// (see `estimate_wire_size`). Pass the prerequisites that will accompany
+/// the batches (or `&[]`). An op too large for any batch goes alone.
+pub fn pack_ops(ops: Vec<Op>, max_wire: usize, zone: &str, prereqs: &[Prereq]) -> Vec<Vec<Op>> {
+    let z = zone_wire_len(zone);
+    let empty = estimate_wire_size(zone, prereqs, &[]);
     let mut batches = Vec::new();
     let mut cur = Vec::new();
-    let mut size = MESSAGE_OVERHEAD;
+    let mut size = empty;
     for op in ops {
-        let s = op_wire_size(&op);
+        let s = op_wire_size(&op, z);
         if !cur.is_empty() && size + s > max_wire {
             batches.push(std::mem::take(&mut cur));
-            size = MESSAGE_OVERHEAD;
+            size = empty;
         }
         size += s;
         cur.push(op);
@@ -679,23 +738,34 @@ mod tests {
         Op::AddTxt { name: name.to_string(), value: crate::store::split_txt(&vec![b'a'; len]), ttl: 86400 }
     }
 
+    const LONG_ZONE: &str = "a-rather-long-zone-name-for-dnsfs.storage.example.org.";
+
+    fn prereqs() -> Vec<Prereq> {
+        vec![
+            Prereq::TxtEquals { name: "_root".into(), value: vec![b"dnsfs1".to_vec(), vec![b'a'; 32], b"12".to_vec()] },
+            Prereq::TxtEquals { name: "_lock".into(), value: vec![b"dnsfs1".to_vec(), vec![b'h'; 60], b"1700000000".to_vec()] },
+        ]
+    }
+
     #[test]
     fn pack_ops_respects_limit() {
         let ops: Vec<Op> = (0..100)
             .map(|i| add(&format!("{:032x}.d", i), 11 * 1024))
             .chain((0..5).map(|i| Op::DeleteRrset { name: format!("{:032x}.n", i) }))
             .collect();
-        let batches = pack_ops(ops.clone(), 60_000);
+        let pre = prereqs();
+        let batches = pack_ops(ops.clone(), 60_000, "fs.test.", &pre);
         assert!(batches.len() > 1);
         for b in &batches {
             assert!(!b.is_empty());
-            assert!(estimate_wire_size(b) <= 60_000, "{}", estimate_wire_size(b));
+            let est = estimate_wire_size("fs.test.", &pre, b);
+            assert!(est <= 60_000, "{est}");
         }
         // Greedy: no batch could have taken the next batch's first op.
         for w in batches.windows(2) {
             let mut grown = w[0].clone();
             grown.push(w[1][0].clone());
-            assert!(estimate_wire_size(&grown) > 60_000);
+            assert!(estimate_wire_size("fs.test.", &pre, &grown) > 60_000);
         }
         let flat: Vec<Op> = batches.into_iter().flatten().collect();
         assert_eq!(flat, ops);
@@ -704,9 +774,17 @@ mod tests {
     #[test]
     fn pack_ops_oversized_op_goes_alone() {
         let ops = vec![add("a", 100), add("big", 65000), add("b", 100)];
-        let batches = pack_ops(ops.clone(), 60_000);
+        let batches = pack_ops(ops.clone(), 60_000, "fs.test", &[]);
         assert_eq!(batches, vec![vec![ops[0].clone()], vec![ops[1].clone()], vec![ops[2].clone()]]);
-        assert!(pack_ops(vec![], 60_000).is_empty());
+        assert!(pack_ops(vec![], 60_000, "fs.test", &[]).is_empty());
+    }
+
+    /// Encoded size of each batch, built and signed exactly as `update` does.
+    fn encoded_sizes(c: &DnsClient, pre: &[Prereq], batches: &[Vec<Op>]) -> Vec<usize> {
+        batches
+            .iter()
+            .map(|b| c.signed_update_bytes(&Update { prereqs: pre.to_vec(), ops: b.clone() }).unwrap().len())
+            .collect()
     }
 
     #[test]
@@ -714,16 +792,47 @@ mod tests {
         let c = client();
         let ops: Vec<Op> = (0..5)
             .map(|i| add(&format!("{:032x}.d", i), 11 * 1024))
-            .chain([Op::DeleteRrset { name: "_root".into() }, add("_root", 30)])
+            .chain([Op::DeleteRrset { name: "_root".into() }, add("_root", 30), add("@", 0)])
             .collect();
-        let u = Update { prereqs: vec![], ops: ops.clone() };
-        let bytes = c.signed_update_bytes(&u).unwrap();
-        assert!(bytes.len() <= estimate_wire_size(&ops), "{} > {}", bytes.len(), estimate_wire_size(&ops));
+        let pre = prereqs();
+        let est = estimate_wire_size("fs.test.", &pre, &ops);
+        let len = encoded_sizes(&c, &pre, std::slice::from_ref(&ops))[0];
+        assert!(len <= est, "{len} > {est}");
 
         // A 65000-byte object fits in one message.
         let big = vec![add("0123456789abcdef0123456789abcdef.d", 65000)];
-        let bytes = c.signed_update_bytes(&Update { prereqs: vec![], ops: big.clone() }).unwrap();
-        assert!(bytes.len() <= 65535 && bytes.len() <= estimate_wire_size(&big));
+        let len = encoded_sizes(&c, &[], std::slice::from_ref(&big))[0];
+        assert!(len <= 65535 && len <= estimate_wire_size("fs.test.", &[], &big));
+    }
+
+    /// hickory only compresses the first 120 names of a message, so many
+    /// small ops must still fit when every name is written in full.
+    #[test]
+    fn many_small_ops_encode_within_limit() {
+        let c = DnsClient::new("127.0.0.1:5353", LONG_ZONE, parse_key_file(KEYGEN).unwrap()).unwrap();
+        let pre = prereqs();
+        let ops: Vec<Op> = (0..1000)
+            .flat_map(|i| {
+                [
+                    Op::DeleteRrset { name: format!("{:032x}.d", i) },
+                    Op::AddTxt { name: format!("{:032x}.n", i), value: vec![b"x".to_vec()], ttl: 86400 },
+                ]
+            })
+            .collect();
+        let batches = pack_ops(ops.clone(), 60_000, LONG_ZONE, &pre);
+        assert!(batches.iter().any(|b| b.len() > 200), "batches should be well past 120 names");
+        for (b, len) in batches.iter().zip(encoded_sizes(&c, &pre, &batches)) {
+            assert!(len <= 60_000, "{} ops encode to {len} bytes", b.len());
+            assert!(len <= estimate_wire_size(LONG_ZONE, &pre, b));
+        }
+        assert_eq!(batches.concat(), ops);
+
+        // Same on the short test zone.
+        let c = client();
+        let batches = pack_ops(ops, 60_000, "fs.test.", &pre);
+        for len in encoded_sizes(&c, &pre, &batches) {
+            assert!(len <= 60_000, "{len}");
+        }
     }
 
     #[test]
@@ -807,11 +916,54 @@ mod tests {
         // Wrong ID.
         let c = fake_client(|q| Message::response(q.metadata.id.wrapping_add(1), q.metadata.op_code));
         assert!(matches!(c.update(&u), Err(DnsError::Proto(_))));
+        // Unsigned NXDOMAIN must not read as "absent".
+        let c = fake_client(|q| Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::NXDomain));
+        assert!(matches!(c.get_txt("_root"), Err(DnsError::Tsig(m)) if m.contains("not signed")));
         // Unsigned error: reported by rcode, not as a TSIG failure.
         let c = fake_client(|q| Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::Refused));
         assert!(matches!(c.get_txt("x"), Err(DnsError::Rcode(ResponseCode::Refused))));
         let c = fake_client(|q| Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::NXRRSet));
         assert!(matches!(c.update(&u), Err(DnsError::PrereqFailed)));
+    }
+
+    /// Sign `r` as a response to `q` with the test key.
+    fn sign_response(q: &Message, mut r: Message) -> Message {
+        use hickory_proto::rr::TSigResponseContext;
+        let k = parse_key_file(KEYGEN).unwrap();
+        let signer = TSigner::new(k.secret, k.algorithm, Name::from_ascii("dnsfs-test").unwrap(), 300).unwrap();
+        let mac = q.signature().unwrap().data.mac.clone();
+        let ctx = TSigResponseContext::new(q.metadata.id, unix_now(), signer, mac, None);
+        r.set_signature(ctx.sign(&r.to_vec().unwrap()).unwrap());
+        r
+    }
+
+    fn axfr_response(q: Message, trailing: bool) -> Message {
+        use hickory_proto::rr::rdata::SOA;
+        let zone = Name::from_ascii("fs.test.").unwrap();
+        let soa = Record::from_rdata(
+            zone.clone(),
+            60,
+            RData::SOA(SOA::new(zone.clone(), zone.clone(), 1, 3600, 600, 86400, 60)),
+        );
+        let txt = |n: &str| {
+            Record::from_rdata(Name::from_ascii(n).unwrap(), 0, RData::TXT(txt_rdata(&vec![b"v".to_vec()]).unwrap()))
+        };
+        let mut r = Message::response(q.metadata.id, q.metadata.op_code);
+        r.add_query(q.queries[0].clone());
+        r.add_answers([soa.clone(), txt("a.fs.test."), soa]);
+        if trailing {
+            r.add_answer(txt("b.fs.test."));
+        }
+        sign_response(&q, r)
+    }
+
+    #[test]
+    fn axfr_stops_at_closing_soa() {
+        let c = fake_client(|q| axfr_response(q, false));
+        let z = c.axfr().unwrap();
+        assert_eq!(z.keys().collect::<Vec<_>>(), ["a"]);
+        let c = fake_client(|q| axfr_response(q, true));
+        assert!(matches!(c.axfr(), Err(DnsError::Proto(m)) if m.contains("after the closing SOA")));
     }
 
     #[test]
