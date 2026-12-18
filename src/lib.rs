@@ -2,3 +2,4 @@
 
 pub mod dns;
 pub mod store;
+pub mod lease;
