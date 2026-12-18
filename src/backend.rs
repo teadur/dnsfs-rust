@@ -206,8 +206,17 @@ pub struct Backend {
     /// `_root` values we sent whose outcome is unknown (the update errored).
     /// The server may still apply one late, so a `_root` equal to one of
     /// these is ours. Cleared once a commit is confirmed (older updates
-    /// required an older `_root` and can no longer apply).
+    /// required an older `_root` and can no longer apply) or a fence settles
+    /// them. Non-empty implies `fence_needed`.
     pub unconfirmed: Vec<RootValue>,
+    /// An update carrying our `_lock` value as a prerequisite (an upload, a
+    /// root update, a GC delete) ended with an unknown outcome, so the server
+    /// may still apply it at any later time, in any order with our newer
+    /// updates. A stale GC delete landing after a re-upload of the same blob
+    /// would destroy committed data. Before the next upload, commit or GC we
+    /// therefore renew the lease (confirmed): `_lock` then holds a value no
+    /// pending update requires, so none of them can apply any more.
+    pub fence_needed: bool,
     ttl: Duration,
 }
 
@@ -322,6 +331,7 @@ impl Backend {
             zone: zone.to_string(),
             uncommitted: HashMap::new(),
             unconfirmed: Vec::new(),
+            fence_needed: false,
             ttl: lease_ttl,
         };
         let listed = b.list();
@@ -443,12 +453,44 @@ impl Backend {
                 Some(r) if self.unconfirmed.contains(&r) => {
                     info!("an earlier commit (generation {}) did land", r.generation);
                     self.committed = Some(r);
+                    // Any of them that did not land required an older `_root`.
+                    // (`uncommitted` is kept: it may hold uploads for the
+                    // snapshot being committed now; `recovery_file` filters it.)
                     self.unconfirmed.clear();
-                    self.uncommitted.clear();
                 }
                 _ => return Err(self.lease_lost()),
             }
         }
+        Ok(())
+    }
+
+    /// If an update of ours has an unknown outcome, renew the lease first
+    /// (see `fence_needed`). Afterwards no such update can apply any more.
+    fn fence(&mut self) -> Result<(), CommitError> {
+        if self.fence_needed {
+            info!("renewing the lease to cut off updates whose outcome is unknown");
+            self.renew_lease()?;
+        }
+        Ok(())
+    }
+
+    /// After a confirmed renewal while `fence_needed`: every update we sent
+    /// before has either been applied or never will be. Settle `_root`
+    /// against `unconfirmed` for good.
+    fn settle_after_fence(&mut self) -> Result<(), CommitError> {
+        let root = get_txt_retrying(&self.client, ROOT).map_err(CommitError::Dns)?;
+        let root = root.as_ref().and_then(RootValue::parse);
+        if root != self.committed {
+            match root {
+                Some(r) if self.unconfirmed.contains(&r) => {
+                    info!("an earlier commit (generation {}) did land", r.generation);
+                    self.committed = Some(r);
+                }
+                _ => return Err(self.lease_lost()),
+            }
+        }
+        self.unconfirmed.clear();
+        self.fence_needed = false;
         Ok(())
     }
 
@@ -466,7 +508,12 @@ impl Backend {
                     reconciled = true;
                 }
                 Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
-                Err(e) => return Err(CommitError::Dns(e)),
+                Err(e) => {
+                    if outcome_unknown(&e) {
+                        self.fence_needed = true;
+                    }
+                    return Err(CommitError::Dns(e));
+                }
             }
         }
     }
@@ -479,6 +526,7 @@ impl Backend {
     /// them and against our own late renewals before it counts as LeaseLost.
     pub fn commit(&mut self, snap: &Snapshot) -> Result<(), CommitError> {
         self.writable()?;
+        self.fence()?;
 
         // 1. Objects. Only ids confirmed uploaded (Ok) are added to `known`;
         //    on an unknown outcome a later retry re-uploads them (same name,
@@ -506,11 +554,13 @@ impl Backend {
         // 2. The commit pointer.
         let mut reconciled = false;
         let new = loop {
-            if self.committed.as_ref().is_some_and(|c| c.root == snap.root) {
-                // Nothing changed (or a late-applied commit of this very tree
-                // was adopted); anything uploaded is part of it or garbage.
+            // Nothing changed (or a late-applied commit of this very tree was
+            // adopted); anything uploaded is part of it or garbage. Only while
+            // no root update of ours is pending: otherwise one could still
+            // land and replace this tree (the fence above settles them, so
+            // this holds; if not, committing a new generation is still right).
+            if self.unconfirmed.is_empty() && self.committed.as_ref().is_some_and(|c| c.root == snap.root) {
                 self.uncommitted.clear();
-                self.unconfirmed.clear();
                 return Ok(());
             }
             let generation = self.committed.as_ref().map_or(1, |c| c.generation + 1);
@@ -540,6 +590,7 @@ impl Backend {
                     // The server may have applied it, or may still apply it
                     // later: remember it until a commit is confirmed.
                     self.unconfirmed.push(new.clone());
+                    self.fence_needed = true;
                     match get_txt_retrying(&self.client, ROOT) {
                         Ok(cur) if cur.as_ref().and_then(RootValue::parse).as_ref() == Some(&new) => {
                             info!("commit outcome was unknown ({e}) but _root shows it landed");
@@ -605,20 +656,23 @@ impl Backend {
     /// are not blob names (they are never in `known`). Returns the number of
     /// records deleted.
     pub fn gc(&mut self, reachable: &HashSet<BlobId>) -> Result<usize, CommitError> {
-        let held = self.writable()?.clone();
-        if !self.unconfirmed.is_empty() {
-            // A commit we sent may yet land, so we cannot know whether
-            // `reachable` covers the committed root. Skip until one confirms.
-            warn!("skipping GC: the outcome of an earlier commit is still unknown");
+        self.writable()?;
+        let committed = self.committed.clone();
+        self.fence()?;
+        if self.committed != committed {
+            // The fence found that an earlier commit of ours landed late:
+            // `reachable` describes an older tree. Skip; the caller's next
+            // GC uses the right one.
+            warn!("skipping GC: the committed root changed");
             return Ok(0);
         }
-        let sizing_lock = held_prereq(&held);
+        debug_assert!(self.unconfirmed.is_empty(), "fence settles unconfirmed commits");
+        let sizing_lock = held_prereq(self.writable()?);
         let ids = gc_candidates(&self.known, reachable, self.committed.as_ref());
         if ids.is_empty() {
             return Ok(0);
         }
         let ops: Vec<Op> = ids.iter().map(|id| Op::DeleteRrset { name: record_name(id) }).collect();
-        let committed = self.committed.clone();
         let mut done = 0;
         let mut reconciled = false;
         for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&sizing_lock)) {
@@ -635,13 +689,11 @@ impl Backend {
                         break;
                     }
                     Err(DnsError::PrereqFailed) if !reconciled => {
-                        // Perhaps a renewal of ours applied late.
+                        // Perhaps a renewal of ours applied late. (With no
+                        // unconfirmed commit, reconcile cannot change
+                        // `committed`: `reachable` stays valid.)
                         self.reconcile()?;
                         reconciled = true;
-                        if self.committed != committed {
-                            warn!("stopping GC: the committed root changed");
-                            return Ok(done);
-                        }
                     }
                     Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
                     Err(e) => {
@@ -658,6 +710,9 @@ impl Backend {
                             for id in &attempted {
                                 self.known.remove(id);
                             }
+                            // And the deletes may still land later, after a
+                            // re-upload of one of them: fence before writing.
+                            self.fence_needed = true;
                         }
                         return Err(CommitError::Dns(e));
                     }
@@ -680,6 +735,9 @@ impl Backend {
             match lease::renew(&self.client, &held, self.ttl) {
                 Ok(v) => {
                     self.lease = Some(v);
+                    if self.fence_needed {
+                        self.settle_after_fence()?;
+                    }
                     return Ok(());
                 }
                 Err(LeaseError::Dns(e)) => return Err(CommitError::Dns(e)),
@@ -696,10 +754,19 @@ impl Backend {
     pub fn close(&mut self) -> Result<(), CommitError> {
         let Some(held) = self.lease.clone() else { return Ok(()) };
         let mut r = lease::release(&self.client, &held);
-        if matches!(r, Err(LeaseError::Lost)) && self.state == State::Writable && self.reconcile().is_ok() {
-            // A renewal of ours applied late: release the value it left.
-            if let Some(held) = self.lease.clone() {
-                r = lease::release(&self.client, &held);
+        if matches!(r, Err(LeaseError::Lost)) {
+            // A renewal of ours may have applied late (also after we gave the
+            // lease up as lost): release the value it left, or the next mount
+            // is refused until it expires.
+            match get_txt_retrying(&self.client, LOCK) {
+                Ok(cur) => match cur.as_ref().and_then(LockValue::parse) {
+                    Some(l) if l.holder == held.holder => {
+                        info!("a lease renewal applied late; releasing it");
+                        r = lease::release(&self.client, &l);
+                    }
+                    _ => {}
+                },
+                Err(e) => warn!("re-reading _lock: {e}"),
             }
         }
         match r {
@@ -775,6 +842,7 @@ mod tests {
             zone: "fs.test.".into(),
             uncommitted: HashMap::new(),
             unconfirmed: Vec::new(),
+            fence_needed: false,
             ttl: Duration::from_secs(60),
         }
     }

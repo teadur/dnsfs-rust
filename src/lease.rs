@@ -146,9 +146,11 @@ pub fn acquire(c: &DnsClient, current: Option<&Txt>, ttl: Duration, force: bool)
     }
 }
 
-/// Extend our lease; returns the new value (same holder, new expiry).
+/// Extend our lease; returns the new value (same holder, new expiry). The
+/// expiry always grows, so every renewal writes a value `_lock` never held
+/// before: updates still pending with an older value can no longer apply.
 pub fn renew(c: &DnsClient, held: &LockValue, ttl: Duration) -> Result<LockValue, LeaseError> {
-    let new = LockValue { holder: held.holder.clone(), expires: expiry(unix_now(), ttl) };
+    let new = LockValue { holder: held.holder.clone(), expires: expiry(unix_now(), ttl).max(held.expires + 1) };
     match replace(c, held_prereq(held), &new) {
         Ok(()) => Ok(new),
         Err(DnsError::PrereqFailed) => Err(LeaseError::Lost),

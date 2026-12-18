@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use common::{client, reset_zone, ZONE};
+use common::{client, key_text, reset_zone, ZONE};
 use dnsfs_rs::backend::{Access, Backend, CommitError, MountError, RootValue, State};
-use dnsfs_rs::dns::{Op, Update};
-use dnsfs_rs::lease::LockValue;
+use dnsfs_rs::dns::{parse_key_file, DnsClient, DnsError, Op, Update};
+use dnsfs_rs::lease::{held_prereq, LockValue};
 use dnsfs_rs::recovery::{self, Applied, RecoveryFile};
 use dnsfs_rs::store::{
     chunk_data, decode_object, encode_object, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore,
@@ -416,6 +416,7 @@ fn uncertain_setup(landed: bool) -> (Backend, Snapshot, RootValue) {
         set_root_raw(&sent);
     }
     a.unconfirmed = vec![sent.clone()];
+    a.fence_needed = true;
     (a, s1, sent)
 }
 
@@ -606,5 +607,157 @@ fn open_racing_a_live_writer_does_not_gc_its_commit() {
     reachable_from(&committed.root, &zone_store());
     // A can no longer write.
     assert!(matches!(a.commit(&snap(&t1, &a.known)), Err(CommitError::LeaseLost)));
+    b.close().unwrap();
+}
+
+/// A client whose every update fails after it was sent (the connection is
+/// accepted, then closed): the outcome is unknown, as after a timeout.
+fn dead_client() -> DnsClient {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            drop(c);
+        }
+    });
+    DnsClient::new(&addr, ZONE, parse_key_file(&key_text()).unwrap()).unwrap()
+}
+
+/// The deletes of a GC batch whose outcome is unknown may be applied late,
+/// after the same blob was uploaded again for a new commit. They must no
+/// longer be able to apply by then, or the committed tree loses a record.
+#[test]
+#[ignore]
+fn stale_gc_delete_cannot_land_after_reupload() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let t1 = T::Dir(vec![("x", T::File(b"content that comes back"))]);
+    a.commit(&snap(&t1, &a.known)).unwrap();
+    let s2 = snap(&T::Dir(vec![]), &a.known);
+    a.commit(&s2).unwrap();
+    // GC of t1's objects; the reply never arrives.
+    let doomed: Vec<BlobId> = a
+        .known
+        .iter()
+        .filter(|id| !s2.reachable.contains(id))
+        .cloned()
+        .collect();
+    assert!(!doomed.is_empty());
+    let good = std::mem::replace(&mut a.client, dead_client());
+    assert!(matches!(a.gc(&s2.reachable), Err(CommitError::Dns(_))));
+    a.client = good;
+    let stale_lock = a.lease.clone().unwrap();
+
+    // The same content comes back and is committed again.
+    let s3 = snap(&t1, &a.known);
+    a.commit(&s3).unwrap();
+    assert_eq!(a.state, State::Writable);
+
+    // Now the server gets to the old GC batch.
+    let stale = Update {
+        prereqs: vec![held_prereq(&stale_lock)],
+        ops: doomed
+            .iter()
+            .map(|id| Op::DeleteRrset {
+                name: record_name(id),
+            })
+            .collect(),
+    };
+    assert!(
+        matches!(client().update(&stale), Err(DnsError::PrereqFailed)),
+        "the stale delete must not apply"
+    );
+    let committed = root_in_zone().unwrap();
+    assert_eq!(committed.root, s3.root);
+    reachable_from(&committed.root, &zone_store());
+    a.close().unwrap();
+}
+
+/// A root update with an unknown outcome is pending while the tree goes back
+/// to the committed one. "Nothing to commit" must not leave the pending
+/// update able to land (GC would then have deleted the objects it needs).
+#[test]
+#[ignore]
+fn pending_root_update_cannot_land_after_unchanged_commit() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let t0 = T::Dir(vec![("base", T::File(b"base"))]);
+    let s0 = snap(&t0, &a.known);
+    a.commit(&s0).unwrap();
+    let committed = a.committed.clone().unwrap();
+    // A commit of s1 was sent; the reply never arrived, nothing landed yet.
+    let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
+    upload_raw(&s1.new_blobs);
+    let pending = RootValue {
+        root: s1.root.clone(),
+        generation: committed.generation + 1,
+    };
+    a.unconfirmed = vec![pending.clone()];
+    a.fence_needed = true;
+    let stale_lock = a.lease.clone().unwrap();
+
+    a.commit(&snap(&t0, &a.known)).unwrap();
+    assert!(a.unconfirmed.is_empty());
+    assert_eq!(a.committed.as_ref(), Some(&committed));
+
+    let stale = Update {
+        prereqs: vec![
+            dnsfs_rs::dns::Prereq::TxtEquals {
+                name: "_root".into(),
+                value: committed.to_txt(),
+            },
+            held_prereq(&stale_lock),
+        ],
+        ops: vec![
+            Op::DeleteRrset {
+                name: "_root".into(),
+            },
+            Op::AddTxt {
+                name: "_root".into(),
+                value: pending.to_txt(),
+                ttl: 0,
+            },
+        ],
+    };
+    assert!(
+        matches!(client().update(&stale), Err(DnsError::PrereqFailed)),
+        "the pending commit must not land"
+    );
+    assert_eq!(root_in_zone(), Some(committed));
+    a.close().unwrap();
+}
+
+/// Every renewal writes a new `_lock` value, even twice within one second.
+#[test]
+#[ignore]
+fn renewals_always_change_the_lock() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let before = a.lease.clone().unwrap();
+    a.renew_lease().unwrap();
+    a.renew_lease().unwrap();
+    let after = a.lease.clone().unwrap();
+    assert!(after.expires >= before.expires + 2);
+    assert_eq!(lock_in_zone(), Some(after));
+    a.close().unwrap();
+}
+
+/// After the mount gave the lease up as lost (its own expiry passed), a
+/// renewal of ours may still land. Closing releases it anyway, so the next
+/// mount is not refused.
+#[test]
+#[ignore]
+fn close_after_lease_lost_releases_a_late_renewal() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let held = a.lease.clone().unwrap();
+    set_lock_raw(&LockValue {
+        holder: held.holder.clone(),
+        expires: held.expires + 100,
+    });
+    a.state = State::LeaseLost;
+    a.close().expect("close releases the late renewal");
+    assert_eq!(lock_in_zone(), None);
+    let (mut b, _, _) = rw(false);
     b.close().unwrap();
 }
