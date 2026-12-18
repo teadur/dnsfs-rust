@@ -90,7 +90,9 @@ truncated to 128 bits, lowercase hex (32 chars).
 | `<hash>.d` | TXT: one data chunk, base64, split into 255-byte strings |
 | `<hash>.n` | TXT: one inode object, compact JSON, split into 255-byte strings |
 
-`holder-id` = `<hostname>:<pid>:<random 64-bit hex>`, new for each mount.
+`holder-id` = `<hostname>:<pid>:<random 64-bit hex>`, new for each mount (the hostname
+part is cut to 64 bytes, so an object upload with its `_lock` prerequisite fits one
+message).
 
 Inode objects (JSON, versioned with `"v":1`):
 - file: `{kind:"file", mode, uid, gid, atime, mtime, ctime, size, chunks:[hash…]}`
@@ -105,7 +107,8 @@ Chunk size: 8 KiB raw (~11 KB base64), so several fit in one update message.
 Base64 rather than raw bytes in TXT for robustness across server storage
 backends and readability with `dig` (README already promises base64).
 
-Size limits that fall out of this: an inode object must fit in one RR (~64 KB), so a
+Size limits that fall out of this: an inode object must fit in one RR (at most
+64000 bytes, leaving room for the prerequisite and TSIG in the message), so a
 file can have at most ~1,900 chunks (~15 MB), and a directory roughly a thousand
 entries depending on name length. Exceeding these returns `EFBIG`/`ENOSPC`.
 

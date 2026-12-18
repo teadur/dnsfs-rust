@@ -97,12 +97,20 @@ fn expiry(now: u64, ttl: Duration) -> u64 {
     now + ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0)
 }
 
-pub fn new_holder_id() -> String {
-    let host: String = gethostname::gethostname()
-        .to_string_lossy()
-        .chars()
+/// Longest host name part of a holder id (keeps `_lock` prerequisites small).
+pub const MAX_HOST_BYTES: usize = 64;
+
+/// The host name as used in holder ids: `[A-Za-z0-9.-]` (others become '-'),
+/// at most `MAX_HOST_BYTES` long.
+pub fn sanitize_host(raw: &str) -> String {
+    raw.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
-        .collect();
+        .take(MAX_HOST_BYTES)
+        .collect()
+}
+
+pub fn new_holder_id() -> String {
+    let host = sanitize_host(&gethostname::gethostname().to_string_lossy());
     format!("{host}:{}:{:016x}", std::process::id(), rand::random::<u64>())
 }
 
@@ -229,6 +237,12 @@ mod tests {
         assert_eq!(parts[1], std::process::id().to_string());
         assert!(!parts[2].is_empty());
         assert_ne!(id, new_holder_id());
+    }
+
+    #[test]
+    fn host_part_is_capped() {
+        assert_eq!(sanitize_host("a b/c"), "a-b-c");
+        assert_eq!(sanitize_host(&"h".repeat(300)), "h".repeat(MAX_HOST_BYTES));
     }
 
     #[test]

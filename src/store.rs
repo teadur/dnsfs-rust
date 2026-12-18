@@ -12,7 +12,9 @@ use std::fmt;
 
 pub type Hash = String;
 pub const CHUNK_SIZE: usize = 8192;
-pub const MAX_OBJECT_BYTES: usize = 65000;
+/// Largest stored object. With the `_lock` prerequisite, a long zone name and
+/// the TSIG record, one upload still fits in a 65535-byte DNS message.
+pub const MAX_OBJECT_BYTES: usize = 64000;
 const OBJECT_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]

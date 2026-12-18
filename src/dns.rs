@@ -466,23 +466,31 @@ impl DnsClient {
     /// Encoded, signed update message (for size checks in tests).
     #[cfg(test)]
     fn signed_update_bytes(&self, u: &Update) -> Result<Vec<u8>, DnsError> {
-        let mut msg = self.update_message(u)?;
-        msg.finalize(&self.signer, unix_now()).map_err(proto)?;
-        msg.to_vec().map_err(proto)
+        self.sign_and_encode(self.update_message(u)?).map(|(bytes, _)| bytes)
     }
 
-    /// Sign `msg` and send it over a new TCP connection.
-    fn send(&self, mut msg: Message) -> Result<(TcpStream, u16, TSigVerifier), DnsError> {
+    /// Sign and encode `msg`. hickory's encoder does not fail on a message
+    /// over 65535 bytes: it drops the records that do not fit and sets the
+    /// TC bit. Such a message must never be sent (an update would silently
+    /// lose ops), so a set TC bit is an error.
+    fn sign_and_encode(&self, mut msg: Message) -> Result<(Vec<u8>, TSigVerifier), DnsError> {
         msg.metadata.recursion_desired = false;
-        let id = msg.metadata.id;
         let verifier = msg
             .finalize(&self.signer, unix_now())
             .map_err(proto)?
             .ok_or_else(|| proto("TSIG signer returned no verifier"))?;
         let bytes = msg.to_vec().map_err(proto)?;
-        if bytes.len() > MAX_MESSAGE {
-            return Err(proto(format!("message too large: {} bytes", bytes.len())));
+        let truncated = bytes.get(2).is_some_and(|b| b & 0x02 != 0);
+        if truncated || bytes.len() > MAX_MESSAGE {
+            return Err(proto(format!("message too large (over {MAX_MESSAGE} bytes)")));
         }
+        Ok((bytes, verifier))
+    }
+
+    /// Sign `msg` and send it over a new TCP connection.
+    fn send(&self, msg: Message) -> Result<(TcpStream, u16, TSigVerifier), DnsError> {
+        let id = msg.metadata.id;
+        let (bytes, verifier) = self.sign_and_encode(msg)?;
         let mut stream = TcpStream::connect_timeout(&self.server, TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -799,10 +807,32 @@ mod tests {
         let len = encoded_sizes(&c, &pre, std::slice::from_ref(&ops))[0];
         assert!(len <= est, "{len} > {est}");
 
-        // A 65000-byte object fits in one message.
-        let big = vec![add("0123456789abcdef0123456789abcdef.d", 65000)];
+        // A maximum-size object fits in one message.
+        let big = vec![add("0123456789abcdef0123456789abcdef.d", crate::store::MAX_OBJECT_BYTES)];
         let len = encoded_sizes(&c, &[], std::slice::from_ref(&big))[0];
         assert!(len <= 65535 && len <= estimate_wire_size("fs.test.", &[], &big));
+    }
+
+    /// The largest object upload the backend can send: a `MAX_OBJECT_BYTES`
+    /// object with the `_lock` prerequisite of the longest holder id, in a
+    /// long zone, signed. It must fit in one DNS message.
+    #[test]
+    fn max_object_upload_with_lock_prereq_fits_in_a_message() {
+        use crate::backend::upload_op;
+        use crate::lease::{held_prereq, sanitize_host, LockValue};
+        use crate::store::{hash_bytes, Blob, BlobId, Kind, MAX_OBJECT_BYTES};
+        // As long as a zone can be while `<hash>.n` names still fit in 255 bytes.
+        let zone = format!("{}.", vec!["z".repeat(63); 3].join("."));
+        let c = DnsClient::new("127.0.0.1:5353", &zone, parse_key_file(KEYGEN).unwrap()).unwrap();
+        let host = sanitize_host(&"h".repeat(300));
+        let holder = format!("{host}:{}:{:016x}", u32::MAX, u64::MAX);
+        let lock = held_prereq(&LockValue { holder, expires: u64::MAX });
+        let bytes = vec![b'x'; MAX_OBJECT_BYTES];
+        let blob = Blob { id: BlobId { kind: Kind::Node, hash: hash_bytes(&bytes) }, bytes };
+        let ops = vec![upload_op(&blob)];
+        let len = c.signed_update_bytes(&Update { prereqs: vec![lock.clone()], ops: ops.clone() }).unwrap().len();
+        assert!(len <= MAX_MESSAGE, "{len} bytes");
+        assert!(len <= estimate_wire_size(&zone, &[lock], &ops));
     }
 
     /// hickory only compresses the first 120 names of a message, so many
