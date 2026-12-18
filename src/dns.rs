@@ -163,7 +163,9 @@ pub fn parse_key_file(text: &str) -> Result<TsigKey, DnsError> {
     }
 
     Name::from_ascii(&name).map_err(|_| key_err(format!("invalid key name {name:?}")))?;
-    let alg_text = algorithm.ok_or_else(|| key_err("missing `algorithm`"))?.to_ascii_lowercase();
+    let alg_text = algorithm
+        .ok_or_else(|| key_err("missing `algorithm`"))?
+        .to_ascii_lowercase();
     let algorithm = Name::from_ascii(&alg_text)
         .map(TsigAlgorithm::from_name)
         .map_err(|_| key_err(format!("invalid algorithm {alg_text:?}")))?;
@@ -177,7 +179,11 @@ pub fn parse_key_file(text: &str) -> Result<TsigKey, DnsError> {
     if secret.is_empty() {
         return Err(key_err("secret is empty"));
     }
-    Ok(TsigKey { name, algorithm, secret })
+    Ok(TsigKey {
+        name,
+        algorithm,
+        secret,
+    })
 }
 
 /// TXT RDATA: a list of character-strings (each at most 255 bytes).
@@ -193,9 +199,15 @@ pub enum Prereq {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    AddTxt { name: String, value: Txt, ttl: u32 },
+    AddTxt {
+        name: String,
+        value: Txt,
+        ttl: u32,
+    },
     /// Delete the TXT RRset at `name`.
-    DeleteRrset { name: String },
+    DeleteRrset {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -221,8 +233,12 @@ pub enum DnsError {
 impl fmt::Display for DnsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DnsError::PrereqFailed => f.write_str("DNS update prerequisite failed (zone changed concurrently)"),
-            DnsError::Rcode(rc) => write!(f, "DNS server refused the request ({})", rcode_name(*rc)),
+            DnsError::PrereqFailed => {
+                f.write_str("DNS update prerequisite failed (zone changed concurrently)")
+            }
+            DnsError::Rcode(rc) => {
+                write!(f, "DNS server refused the request ({})", rcode_name(*rc))
+            }
             DnsError::Tsig(s) => write!(f, "TSIG verification failed: {s}"),
             DnsError::Io(e) => write!(f, "DNS I/O error: {e}"),
             DnsError::KeyFile(s) => write!(f, "invalid TSIG key file: {s}"),
@@ -281,7 +297,10 @@ fn tsig_error_name(e: TsigError) -> String {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// A TSIG-authenticated connection target for one zone.
@@ -306,10 +325,18 @@ fn resolve_server(server: &str) -> Result<SocketAddr, DnsError> {
     if let Ok(sa) = server.parse::<SocketAddr>() {
         return Ok(sa);
     }
-    if let Ok(ip) = server.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+    if let Ok(ip) = server
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
         return Ok(SocketAddr::new(ip, 53));
     }
-    let with_port = if server.contains(':') { server.to_string() } else { format!("{server}:53") };
+    let with_port = if server.contains(':') {
+        server.to_string()
+    } else {
+        format!("{server}:53")
+    };
     with_port
         .to_socket_addrs()?
         .next()
@@ -320,12 +347,19 @@ impl DnsClient {
     /// `server` is `host[:port]` (default port 53); `zone` with or without trailing dot.
     pub fn new(server: &str, zone: &str, key: TsigKey) -> Result<Self, DnsError> {
         let server = resolve_server(server)?;
-        let mut zone = Name::from_ascii(zone).map_err(|e| proto(format!("invalid zone {zone:?}: {e}")))?.to_lowercase();
+        let mut zone = Name::from_ascii(zone)
+            .map_err(|e| proto(format!("invalid zone {zone:?}: {e}")))?
+            .to_lowercase();
         zone.set_fqdn(true);
-        let key_name = Name::from_ascii(&key.name).map_err(|_| key_err(format!("invalid key name {:?}", key.name)))?;
+        let key_name = Name::from_ascii(&key.name)
+            .map_err(|_| key_err(format!("invalid key name {:?}", key.name)))?;
         let signer = TSigner::new(key.secret, key.algorithm, key_name, TSIG_FUDGE)
             .map_err(|e| key_err(e.to_string()))?;
-        Ok(DnsClient { server, zone, signer })
+        Ok(DnsClient {
+            server,
+            zone,
+            signer,
+        })
     }
 
     /// Transfer the zone; returns every TXT RRset by relative lowercase name.
@@ -383,9 +417,10 @@ impl DnsClient {
         let (resp, _) = self.receive(&mut stream, id, &mut verifier)?;
         match resp.metadata.response_code {
             ResponseCode::NoError => Ok(()),
-            ResponseCode::YXRRSet | ResponseCode::NXRRSet | ResponseCode::YXDomain | ResponseCode::NXDomain => {
-                Err(DnsError::PrereqFailed)
-            }
+            ResponseCode::YXRRSet
+            | ResponseCode::NXRRSet
+            | ResponseCode::YXDomain
+            | ResponseCode::NXDomain => Err(DnsError::PrereqFailed),
             rc => Err(DnsError::Rcode(rc)),
         }
     }
@@ -421,7 +456,9 @@ impl DnsClient {
 
     fn query(&self, name: Name, rtype: RecordType) -> Query {
         let mut q = Query::new();
-        q.set_name(name).set_query_type(rtype).set_query_class(DNSClass::IN);
+        q.set_name(name)
+            .set_query_type(rtype)
+            .set_query_class(DNSClass::IN);
         q
     }
 
@@ -466,7 +503,8 @@ impl DnsClient {
     /// Encoded, signed update message (for size checks in tests).
     #[cfg(test)]
     fn signed_update_bytes(&self, u: &Update) -> Result<Vec<u8>, DnsError> {
-        self.sign_and_encode(self.update_message(u)?).map(|(bytes, _)| bytes)
+        self.sign_and_encode(self.update_message(u)?)
+            .map(|(bytes, _)| bytes)
     }
 
     /// Sign and encode `msg`. hickory's encoder does not fail on a message
@@ -482,7 +520,9 @@ impl DnsClient {
         let bytes = msg.to_vec().map_err(proto)?;
         let truncated = bytes.get(2).is_some_and(|b| b & 0x02 != 0);
         if truncated || bytes.len() > MAX_MESSAGE {
-            return Err(proto(format!("message too large (over {MAX_MESSAGE} bytes)")));
+            return Err(proto(format!(
+                "message too large (over {MAX_MESSAGE} bytes)"
+            )));
         }
         Ok((bytes, verifier))
     }
@@ -527,10 +567,15 @@ impl DnsClient {
             // (BADSIG/BADKEY) or cannot be trusted further anyway.
             Some(sig) if sig.data.error.is_some() => {
                 let err = sig.data.error.map(tsig_error_name).unwrap_or_default();
-                return Err(DnsError::Tsig(format!("{err} (server returned {})", rcode_name(rc))));
+                return Err(DnsError::Tsig(format!(
+                    "{err} (server returned {})",
+                    rcode_name(rc)
+                )));
             }
             Some(_) => {
-                verifier.verify(&bytes).map_err(|e| DnsError::Tsig(e.to_string()))?;
+                verifier
+                    .verify(&bytes)
+                    .map_err(|e| DnsError::Tsig(e.to_string()))?;
                 true
             }
             // An unsigned error response (e.g. NOTAUTH): report the rcode.
@@ -549,7 +594,10 @@ impl DnsClient {
         let lower = rel.to_ascii_lowercase();
         let valid = !lower.is_empty()
             && lower.split('.').all(|l| {
-                !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                !l.is_empty()
+                    && l.len() <= 63
+                    && l.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             });
         if !valid {
             return Err(proto(format!("invalid relative name {rel:?}")));
@@ -571,7 +619,11 @@ impl DnsClient {
         if n == 0 {
             return Some("@".into());
         }
-        let labels: Vec<String> = name.iter().take(n).map(|l| String::from_utf8_lossy(l).into_owned()).collect();
+        let labels: Vec<String> = name
+            .iter()
+            .take(n)
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect();
         Some(labels.join("."))
     }
 }
@@ -594,7 +646,11 @@ fn insert_txt(map: &mut BTreeMap<String, Txt>, name: String, value: Txt) {
 /// TXT RDATA for a value; an empty value is one empty character-string
 /// (a TXT RR cannot have zero strings).
 fn txt_rdata(v: &Txt) -> Result<TXT, DnsError> {
-    let strings: Vec<&[u8]> = if v.is_empty() { vec![&[]] } else { v.iter().map(Vec::as_slice).collect() };
+    let strings: Vec<&[u8]> = if v.is_empty() {
+        vec![&[]]
+    } else {
+        v.iter().map(Vec::as_slice).collect()
+    };
     TXT::try_new(strings.into_iter()).map_err(proto)
 }
 
@@ -644,7 +700,9 @@ fn op_wire_size(op: &Op, zone_len: usize) -> usize {
 
 fn prereq_wire_size(p: &Prereq, zone_len: usize) -> usize {
     match p {
-        Prereq::TxtEquals { name, value } => name_wire_len(name, zone_len) + 10 + txt_wire_len(value),
+        Prereq::TxtEquals { name, value } => {
+            name_wire_len(name, zone_len) + 10 + txt_wire_len(value)
+        }
         Prereq::Absent { name } => name_wire_len(name, zone_len) + 10,
     }
 }
@@ -655,7 +713,10 @@ pub fn estimate_wire_size(zone: &str, prereqs: &[Prereq], ops: &[Op]) -> usize {
     let z = zone_wire_len(zone);
     MESSAGE_OVERHEAD
         + z
-        + prereqs.iter().map(|p| prereq_wire_size(p, z)).sum::<usize>()
+        + prereqs
+            .iter()
+            .map(|p| prereq_wire_size(p, z))
+            .sum::<usize>()
         + ops.iter().map(|o| op_wire_size(o, z)).sum::<usize>()
 }
 
@@ -693,7 +754,12 @@ mod tests {
     const SECRET_B64: &str = "R6P+omujFIP3+/8rPV9e/IcINNXiJPp2DCj2bNelLUk=";
 
     fn client() -> DnsClient {
-        DnsClient::new("127.0.0.1:5353", "fs.test.", parse_key_file(KEYGEN).unwrap()).unwrap()
+        DnsClient::new(
+            "127.0.0.1:5353",
+            "fs.test.",
+            parse_key_file(KEYGEN).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -728,7 +794,8 @@ mod tests {
             assert!(matches!(e, DnsError::KeyFile(_)), "{bad:?} -> {e:?}");
         }
         // The secret never appears in the error.
-        let e = parse_key_file("key k { algorithm hmac-sha256; secret \"sekrit!!\"; };").unwrap_err();
+        let e =
+            parse_key_file("key k { algorithm hmac-sha256; secret \"sekrit!!\"; };").unwrap_err();
         assert!(!e.to_string().contains("sekrit"), "{e}");
     }
 
@@ -743,15 +810,25 @@ mod tests {
     }
 
     fn add(name: &str, len: usize) -> Op {
-        Op::AddTxt { name: name.to_string(), value: crate::store::split_txt(&vec![b'a'; len]), ttl: 86400 }
+        Op::AddTxt {
+            name: name.to_string(),
+            value: crate::store::split_txt(&vec![b'a'; len]),
+            ttl: 86400,
+        }
     }
 
     const LONG_ZONE: &str = "a-rather-long-zone-name-for-dnsfs.storage.example.org.";
 
     fn prereqs() -> Vec<Prereq> {
         vec![
-            Prereq::TxtEquals { name: "_root".into(), value: vec![b"dnsfs1".to_vec(), vec![b'a'; 32], b"12".to_vec()] },
-            Prereq::TxtEquals { name: "_lock".into(), value: vec![b"dnsfs1".to_vec(), vec![b'h'; 60], b"1700000000".to_vec()] },
+            Prereq::TxtEquals {
+                name: "_root".into(),
+                value: vec![b"dnsfs1".to_vec(), vec![b'a'; 32], b"12".to_vec()],
+            },
+            Prereq::TxtEquals {
+                name: "_lock".into(),
+                value: vec![b"dnsfs1".to_vec(), vec![b'h'; 60], b"1700000000".to_vec()],
+            },
         ]
     }
 
@@ -759,7 +836,9 @@ mod tests {
     fn pack_ops_respects_limit() {
         let ops: Vec<Op> = (0..100)
             .map(|i| add(&format!("{:032x}.d", i), 11 * 1024))
-            .chain((0..5).map(|i| Op::DeleteRrset { name: format!("{:032x}.n", i) }))
+            .chain((0..5).map(|i| Op::DeleteRrset {
+                name: format!("{:032x}.n", i),
+            }))
             .collect();
         let pre = prereqs();
         let batches = pack_ops(ops.clone(), 60_000, "fs.test.", &pre);
@@ -783,7 +862,14 @@ mod tests {
     fn pack_ops_oversized_op_goes_alone() {
         let ops = vec![add("a", 100), add("big", 65000), add("b", 100)];
         let batches = pack_ops(ops.clone(), 60_000, "fs.test", &[]);
-        assert_eq!(batches, vec![vec![ops[0].clone()], vec![ops[1].clone()], vec![ops[2].clone()]]);
+        assert_eq!(
+            batches,
+            vec![
+                vec![ops[0].clone()],
+                vec![ops[1].clone()],
+                vec![ops[2].clone()]
+            ]
+        );
         assert!(pack_ops(vec![], 60_000, "fs.test", &[]).is_empty());
     }
 
@@ -791,7 +877,14 @@ mod tests {
     fn encoded_sizes(c: &DnsClient, pre: &[Prereq], batches: &[Vec<Op>]) -> Vec<usize> {
         batches
             .iter()
-            .map(|b| c.signed_update_bytes(&Update { prereqs: pre.to_vec(), ops: b.clone() }).unwrap().len())
+            .map(|b| {
+                c.signed_update_bytes(&Update {
+                    prereqs: pre.to_vec(),
+                    ops: b.clone(),
+                })
+                .unwrap()
+                .len()
+            })
             .collect()
     }
 
@@ -800,7 +893,13 @@ mod tests {
         let c = client();
         let ops: Vec<Op> = (0..5)
             .map(|i| add(&format!("{:032x}.d", i), 11 * 1024))
-            .chain([Op::DeleteRrset { name: "_root".into() }, add("_root", 30), add("@", 0)])
+            .chain([
+                Op::DeleteRrset {
+                    name: "_root".into(),
+                },
+                add("_root", 30),
+                add("@", 0),
+            ])
             .collect();
         let pre = prereqs();
         let est = estimate_wire_size("fs.test.", &pre, &ops);
@@ -808,7 +907,10 @@ mod tests {
         assert!(len <= est, "{len} > {est}");
 
         // A maximum-size object fits in one message.
-        let big = vec![add("0123456789abcdef0123456789abcdef.d", crate::store::MAX_OBJECT_BYTES)];
+        let big = vec![add(
+            "0123456789abcdef0123456789abcdef.d",
+            crate::store::MAX_OBJECT_BYTES,
+        )];
         let len = encoded_sizes(&c, &[], std::slice::from_ref(&big))[0];
         assert!(len <= 65535 && len <= estimate_wire_size("fs.test.", &[], &big));
     }
@@ -826,11 +928,26 @@ mod tests {
         let c = DnsClient::new("127.0.0.1:5353", &zone, parse_key_file(KEYGEN).unwrap()).unwrap();
         let host = sanitize_host(&"h".repeat(300));
         let holder = format!("{host}:{}:{:016x}", u32::MAX, u64::MAX);
-        let lock = held_prereq(&LockValue { holder, expires: u64::MAX });
+        let lock = held_prereq(&LockValue {
+            holder,
+            expires: u64::MAX,
+        });
         let bytes = vec![b'x'; MAX_OBJECT_BYTES];
-        let blob = Blob { id: BlobId { kind: Kind::Node, hash: hash_bytes(&bytes) }, bytes };
+        let blob = Blob {
+            id: BlobId {
+                kind: Kind::Node,
+                hash: hash_bytes(&bytes),
+            },
+            bytes,
+        };
         let ops = vec![upload_op(&blob)];
-        let len = c.signed_update_bytes(&Update { prereqs: vec![lock.clone()], ops: ops.clone() }).unwrap().len();
+        let len = c
+            .signed_update_bytes(&Update {
+                prereqs: vec![lock.clone()],
+                ops: ops.clone(),
+            })
+            .unwrap()
+            .len();
         assert!(len <= MAX_MESSAGE, "{len} bytes");
         assert!(len <= estimate_wire_size(&zone, &[lock], &ops));
     }
@@ -839,18 +956,28 @@ mod tests {
     /// small ops must still fit when every name is written in full.
     #[test]
     fn many_small_ops_encode_within_limit() {
-        let c = DnsClient::new("127.0.0.1:5353", LONG_ZONE, parse_key_file(KEYGEN).unwrap()).unwrap();
+        let c =
+            DnsClient::new("127.0.0.1:5353", LONG_ZONE, parse_key_file(KEYGEN).unwrap()).unwrap();
         let pre = prereqs();
         let ops: Vec<Op> = (0..1000)
             .flat_map(|i| {
                 [
-                    Op::DeleteRrset { name: format!("{:032x}.d", i) },
-                    Op::AddTxt { name: format!("{:032x}.n", i), value: vec![b"x".to_vec()], ttl: 86400 },
+                    Op::DeleteRrset {
+                        name: format!("{:032x}.d", i),
+                    },
+                    Op::AddTxt {
+                        name: format!("{:032x}.n", i),
+                        value: vec![b"x".to_vec()],
+                        ttl: 86400,
+                    },
                 ]
             })
             .collect();
         let batches = pack_ops(ops.clone(), 60_000, LONG_ZONE, &pre);
-        assert!(batches.iter().any(|b| b.len() > 200), "batches should be well past 120 names");
+        assert!(
+            batches.iter().any(|b| b.len() > 200),
+            "batches should be well past 120 names"
+        );
         for (b, len) in batches.iter().zip(encoded_sizes(&c, &pre, &batches)) {
             assert!(len <= 60_000, "{} ops encode to {len} bytes", b.len());
             assert!(len <= estimate_wire_size(LONG_ZONE, &pre, b));
@@ -871,8 +998,22 @@ mod tests {
         assert_eq!(c.abs_name("_Root").unwrap().to_ascii(), "_root.fs.test.");
         assert_eq!(c.abs_name("ab.d").unwrap().to_ascii(), "ab.d.fs.test.");
         assert_eq!(c.abs_name("@").unwrap().to_ascii(), "fs.test.");
-        for bad in ["", ".", "a.", ".a", "a..b", "a b", "a\\.b", "a/b", "é", &"x".repeat(64)] {
-            assert!(matches!(c.abs_name(bad), Err(DnsError::Proto(_))), "{bad:?}");
+        for bad in [
+            "",
+            ".",
+            "a.",
+            ".a",
+            "a..b",
+            "a b",
+            "a\\.b",
+            "a/b",
+            "é",
+            &"x".repeat(64),
+        ] {
+            assert!(
+                matches!(c.abs_name(bad), Err(DnsError::Proto(_))),
+                "{bad:?}"
+            );
         }
         let n = c.abs_name("x.y").unwrap();
         assert_eq!(c.rel_name(&n).as_deref(), Some("x.y"));
@@ -891,7 +1032,10 @@ mod tests {
         assert_eq!(rd.txt_data.len(), 1);
         assert!(rd.txt_data[0].is_empty());
         assert_eq!(txt_value(&rd), Txt::new());
-        assert!(matches!(txt_rdata(&vec![vec![0; 256]]), Err(DnsError::Proto(_))));
+        assert!(matches!(
+            txt_rdata(&vec![vec![0; 256]]),
+            Err(DnsError::Proto(_))
+        ));
     }
 
     #[test]
@@ -900,7 +1044,10 @@ mod tests {
             DnsError::Rcode(ResponseCode::NotAuth).to_string(),
             "DNS server refused the request (NOTAUTH)"
         );
-        assert_eq!(DnsError::Tsig("BADKEY".into()).to_string(), "TSIG verification failed: BADKEY");
+        assert_eq!(
+            DnsError::Tsig("BADKEY".into()).to_string(),
+            "TSIG verification failed: BADKEY"
+        );
         assert!(DnsError::PrereqFailed.to_string().contains("prerequisite"));
         let e: Box<dyn std::error::Error> = Box::new(DnsError::Io(std::io::Error::other("boom")));
         assert!(e.to_string().contains("boom"));
@@ -925,34 +1072,61 @@ mod tests {
     }
 
     fn fake_client(respond: fn(Message) -> Message) -> DnsClient {
-        DnsClient::new(&fake_server(respond), "fs.test", parse_key_file(KEYGEN).unwrap()).unwrap()
+        DnsClient::new(
+            &fake_server(respond),
+            "fs.test",
+            parse_key_file(KEYGEN).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
     fn unauthenticated_responses_are_rejected() {
-        let u = Update { prereqs: vec![], ops: vec![Op::DeleteRrset { name: "x".into() }] };
+        let u = Update {
+            prereqs: vec![],
+            ops: vec![Op::DeleteRrset { name: "x".into() }],
+        };
         // Unsigned success.
         let c = fake_client(|q| Message::response(q.metadata.id, q.metadata.op_code));
         assert!(matches!(c.update(&u), Err(DnsError::Tsig(m)) if m.contains("not signed")));
         // Signed with another key.
         let c = fake_client(|q| {
-            let other = parse_key_file(&KEYGEN.replace(SECRET_B64, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).unwrap();
-            let signer = TSigner::new(other.secret, other.algorithm, Name::from_ascii("dnsfs-test").unwrap(), 300).unwrap();
+            let other = parse_key_file(
+                &KEYGEN.replace(SECRET_B64, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            )
+            .unwrap();
+            let signer = TSigner::new(
+                other.secret,
+                other.algorithm,
+                Name::from_ascii("dnsfs-test").unwrap(),
+                300,
+            )
+            .unwrap();
             let mut r = Message::response(q.metadata.id, q.metadata.op_code);
             r.finalize(&signer, unix_now()).unwrap();
             r
         });
         assert!(matches!(c.update(&u), Err(DnsError::Tsig(_))));
         // Wrong ID.
-        let c = fake_client(|q| Message::response(q.metadata.id.wrapping_add(1), q.metadata.op_code));
+        let c =
+            fake_client(|q| Message::response(q.metadata.id.wrapping_add(1), q.metadata.op_code));
         assert!(matches!(c.update(&u), Err(DnsError::Proto(_))));
         // Unsigned NXDOMAIN must not read as "absent".
-        let c = fake_client(|q| Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::NXDomain));
+        let c = fake_client(|q| {
+            Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::NXDomain)
+        });
         assert!(matches!(c.get_txt("_root"), Err(DnsError::Tsig(m)) if m.contains("not signed")));
         // Unsigned error: reported by rcode, not as a TSIG failure.
-        let c = fake_client(|q| Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::Refused));
-        assert!(matches!(c.get_txt("x"), Err(DnsError::Rcode(ResponseCode::Refused))));
-        let c = fake_client(|q| Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::NXRRSet));
+        let c = fake_client(|q| {
+            Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::Refused)
+        });
+        assert!(matches!(
+            c.get_txt("x"),
+            Err(DnsError::Rcode(ResponseCode::Refused))
+        ));
+        let c = fake_client(|q| {
+            Message::error_msg(q.metadata.id, q.metadata.op_code, ResponseCode::NXRRSet)
+        });
         assert!(matches!(c.update(&u), Err(DnsError::PrereqFailed)));
     }
 
@@ -960,7 +1134,13 @@ mod tests {
     fn sign_response(q: &Message, mut r: Message) -> Message {
         use hickory_proto::rr::TSigResponseContext;
         let k = parse_key_file(KEYGEN).unwrap();
-        let signer = TSigner::new(k.secret, k.algorithm, Name::from_ascii("dnsfs-test").unwrap(), 300).unwrap();
+        let signer = TSigner::new(
+            k.secret,
+            k.algorithm,
+            Name::from_ascii("dnsfs-test").unwrap(),
+            300,
+        )
+        .unwrap();
         let mac = q.signature().unwrap().data.mac.clone();
         let ctx = TSigResponseContext::new(q.metadata.id, unix_now(), signer, mac, None);
         r.set_signature(ctx.sign(&r.to_vec().unwrap()).unwrap());
@@ -973,10 +1153,22 @@ mod tests {
         let soa = Record::from_rdata(
             zone.clone(),
             60,
-            RData::SOA(SOA::new(zone.clone(), zone.clone(), 1, 3600, 600, 86400, 60)),
+            RData::SOA(SOA::new(
+                zone.clone(),
+                zone.clone(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            )),
         );
         let txt = |n: &str| {
-            Record::from_rdata(Name::from_ascii(n).unwrap(), 0, RData::TXT(txt_rdata(&vec![b"v".to_vec()]).unwrap()))
+            Record::from_rdata(
+                Name::from_ascii(n).unwrap(),
+                0,
+                RData::TXT(txt_rdata(&vec![b"v".to_vec()]).unwrap()),
+            )
         };
         let mut r = Message::response(q.metadata.id, q.metadata.op_code);
         r.add_query(q.queries[0].clone());

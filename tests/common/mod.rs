@@ -26,9 +26,19 @@ pub fn client() -> DnsClient {
 /// so deleting every TXT RRset restores the fixture zone.
 pub fn reset_zone(c: &DnsClient) {
     let names = c.axfr().expect("AXFR for reset");
-    let ops: Vec<Op> = names.into_keys().map(|name| Op::DeleteRrset { name }).collect();
+    let ops: Vec<Op> = names
+        .into_keys()
+        .map(|name| Op::DeleteRrset { name })
+        .collect();
     for batch in pack_ops(ops, 60_000, ZONE, &[]) {
-        c.update(&Update { prereqs: vec![], ops: batch }).expect("reset update");
+        c.update(&Update {
+            prereqs: vec![],
+            ops: batch,
+        })
+        .expect("reset update");
     }
-    assert!(c.axfr().expect("AXFR after reset").is_empty(), "zone not empty after reset");
+    assert!(
+        c.axfr().expect("AXFR after reset").is_empty(),
+        "zone not empty after reset"
+    );
 }

@@ -47,7 +47,10 @@ impl BlobStore {
     pub fn get(&self, id: &BlobId) -> Result<Blob, StoreError> {
         self.blobs
             .get(id)
-            .map(|b| Blob { id: id.clone(), bytes: b.clone() })
+            .map(|b| Blob {
+                id: id.clone(),
+                bytes: b.clone(),
+            })
             .ok_or_else(|| StoreError::Missing(id.clone()))
     }
 }
@@ -114,7 +117,9 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::TooLarge(n) => write!(f, "object too large: {n} bytes (max {MAX_OBJECT_BYTES})"),
+            StoreError::TooLarge(n) => {
+                write!(f, "object too large: {n} bytes (max {MAX_OBJECT_BYTES})")
+            }
             StoreError::Decode(m) => write!(f, "decode error: {m}"),
             StoreError::HashMismatch(id) => write!(f, "hash mismatch for {}", record_name(id)),
             StoreError::Missing(id) => write!(f, "missing object {}", record_name(id)),
@@ -131,7 +136,13 @@ pub fn hash_bytes(b: &[u8]) -> Hash {
 }
 
 fn make_blob(kind: Kind, bytes: Vec<u8>) -> Blob {
-    Blob { id: BlobId { kind, hash: hash_bytes(&bytes) }, bytes }
+    Blob {
+        id: BlobId {
+            kind,
+            hash: hash_bytes(&bytes),
+        },
+        bytes,
+    }
 }
 
 fn verify(b: &Blob) -> Result<(), StoreError> {
@@ -151,7 +162,9 @@ pub fn chunk_data(data: &[u8]) -> Vec<Blob> {
 
 pub fn decode_chunk(b: &Blob) -> Result<Vec<u8>, StoreError> {
     verify(b)?;
-    STANDARD.decode(&b.bytes).map_err(|e| StoreError::Decode(e.to_string()))
+    STANDARD
+        .decode(&b.bytes)
+        .map_err(|e| StoreError::Decode(e.to_string()))
 }
 
 pub fn encode_object(o: &Object) -> Result<Blob, StoreError> {
@@ -171,9 +184,13 @@ pub fn encode_object_uncapped(o: &Object) -> Result<Blob, StoreError> {
 
 pub fn decode_object(b: &Blob) -> Result<Object, StoreError> {
     verify(b)?;
-    let o: Object = serde_json::from_slice(&b.bytes).map_err(|e| StoreError::Decode(e.to_string()))?;
+    let o: Object =
+        serde_json::from_slice(&b.bytes).map_err(|e| StoreError::Decode(e.to_string()))?;
     if o.version() != OBJECT_VERSION {
-        return Err(StoreError::Decode(format!("unsupported object version {}", o.version())));
+        return Err(StoreError::Decode(format!(
+            "unsupported object version {}",
+            o.version()
+        )));
     }
     Ok(o)
 }
@@ -207,7 +224,10 @@ pub fn parse_record_name(rel: &str) -> Option<BlobId> {
     if hash.len() != 32 || !hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    Some(BlobId { kind, hash: hash.to_string() })
+    Some(BlobId {
+        kind,
+        hash: hash.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +236,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn meta() -> Meta {
-        Meta { mode: 0o644, uid: 1000, gid: 1000, atime: (1, 2), mtime: (3, 4), ctime: (5, 6) }
+        Meta {
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            atime: (1, 2),
+            mtime: (3, 4),
+            ctime: (5, 6),
+        }
     }
 
     #[test]
@@ -249,9 +276,22 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert("a".to_string(), hash_bytes(b"a"));
         let objs = vec![
-            Object::File { v: 1, meta: meta(), size: 9000, chunks: vec![hash_bytes(b"x"), hash_bytes(b"y")] },
-            Object::Dir { v: 1, meta: meta(), entries },
-            Object::Symlink { v: 1, meta: meta(), target: "/etc/passwd".into() },
+            Object::File {
+                v: 1,
+                meta: meta(),
+                size: 9000,
+                chunks: vec![hash_bytes(b"x"), hash_bytes(b"y")],
+            },
+            Object::Dir {
+                v: 1,
+                meta: meta(),
+                entries,
+            },
+            Object::Symlink {
+                v: 1,
+                meta: meta(),
+                target: "/etc/passwd".into(),
+            },
         ];
         for o in objs {
             let b = encode_object(&o).unwrap();
@@ -268,8 +308,18 @@ mod tests {
         let mut e2 = BTreeMap::new();
         e2.insert("b".to_string(), hash_bytes(b"2"));
         e2.insert("a".to_string(), hash_bytes(b"1"));
-        let a = encode_object(&Object::Dir { v: 1, meta: meta(), entries: e1 }).unwrap();
-        let b = encode_object(&Object::Dir { v: 1, meta: meta(), entries: e2 }).unwrap();
+        let a = encode_object(&Object::Dir {
+            v: 1,
+            meta: meta(),
+            entries: e1,
+        })
+        .unwrap();
+        let b = encode_object(&Object::Dir {
+            v: 1,
+            meta: meta(),
+            entries: e2,
+        })
+        .unwrap();
         assert_eq!(a.id, b.id);
     }
 
@@ -277,18 +327,27 @@ mod tests {
     fn split_txt_respects_255() {
         let data: Vec<u8> = (0..600).map(|i| (i % 251) as u8).collect();
         let parts = split_txt(&data);
-        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![255, 255, 90]);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![255, 255, 90]
+        );
         assert_eq!(join_txt(&parts), data);
     }
 
     #[test]
     fn parse_record_name_roundtrip_and_rejects() {
-        let id = BlobId { kind: Kind::Node, hash: hash_bytes(b"q") };
+        let id = BlobId {
+            kind: Kind::Node,
+            hash: hash_bytes(b"q"),
+        };
         assert_eq!(record_name(&id), format!("{}.n", id.hash));
         assert_eq!(parse_record_name(&record_name(&id)), Some(id.clone()));
         let up = record_name(&id).to_uppercase();
         assert_eq!(parse_record_name(&up), Some(id.clone()));
-        let d = BlobId { kind: Kind::Data, hash: id.hash.clone() };
+        let d = BlobId {
+            kind: Kind::Data,
+            hash: id.hash.clone(),
+        };
         assert_eq!(record_name(&d), format!("{}.d", id.hash));
         assert_eq!(parse_record_name("abc.d"), None);
         assert_eq!(parse_record_name(&format!("{}.x", id.hash)), None);
@@ -302,7 +361,11 @@ mod tests {
         for i in 0..3000 {
             entries.insert(format!("{:040}", i), hash_bytes(b"x"));
         }
-        let r = encode_object(&Object::Dir { v: 1, meta: meta(), entries });
+        let r = encode_object(&Object::Dir {
+            v: 1,
+            meta: meta(),
+            entries,
+        });
         assert!(matches!(r, Err(StoreError::TooLarge(n)) if n > MAX_OBJECT_BYTES));
     }
 
@@ -311,15 +374,29 @@ mod tests {
         let mut c = chunk_data(b"hello").remove(0);
         c.id.hash = hash_bytes(b"other");
         assert!(matches!(decode_chunk(&c), Err(StoreError::HashMismatch(_))));
-        let mut o = encode_object(&Object::Symlink { v: 1, meta: meta(), target: "t".into() }).unwrap();
+        let mut o = encode_object(&Object::Symlink {
+            v: 1,
+            meta: meta(),
+            target: "t".into(),
+        })
+        .unwrap();
         o.id.hash = hash_bytes(b"other");
-        assert!(matches!(decode_object(&o), Err(StoreError::HashMismatch(_))));
+        assert!(matches!(
+            decode_object(&o),
+            Err(StoreError::HashMismatch(_))
+        ));
     }
 
     #[test]
     fn decode_rejects_bad_version() {
         let json = br#"{"kind":"symlink","v":2,"mode":1,"uid":1,"gid":1,"atime":[0,0],"mtime":[0,0],"ctime":[0,0],"target":"t"}"#.to_vec();
-        let b = Blob { id: BlobId { kind: Kind::Node, hash: hash_bytes(&json) }, bytes: json };
+        let b = Blob {
+            id: BlobId {
+                kind: Kind::Node,
+                hash: hash_bytes(&json),
+            },
+            bytes: json,
+        };
         assert!(matches!(decode_object(&b), Err(StoreError::Decode(_))));
     }
 }

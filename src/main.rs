@@ -73,15 +73,22 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
-    let n: u64 = num.parse().map_err(|_| format!("invalid duration {s:?} (use e.g. 5s, 500ms, 2m)"))?;
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid duration {s:?} (use e.g. 5s, 500ms, 2m)"))?;
     let ms = match unit {
         "ms" => Some(n),
         "" | "s" => n.checked_mul(1000),
         "m" => n.checked_mul(60_000),
         "h" => n.checked_mul(3_600_000),
-        _ => return Err(format!("invalid duration unit in {s:?} (use ms, s, m or h)")),
+        _ => {
+            return Err(format!(
+                "invalid duration unit in {s:?} (use ms, s, m or h)"
+            ))
+        }
     };
-    ms.map(Duration::from_millis).ok_or_else(|| format!("duration {s:?} is too long"))
+    ms.map(Duration::from_millis)
+        .ok_or_else(|| format!("duration {s:?} is too long"))
 }
 
 fn parse_flush_interval(s: &str) -> Result<Duration, String> {
@@ -107,7 +114,15 @@ fn parse_lease(s: &str) -> Result<Duration, String> {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let code = match Cli::parse().cmd {
-        Cmd::Mount { mountpoint, conn, read_only, force, flush_interval, lease, allow_other } => {
+        Cmd::Mount {
+            mountpoint,
+            conn,
+            read_only,
+            force,
+            flush_interval,
+            lease,
+            allow_other,
+        } => {
             // Absolute, so the signal thread can find it in mountinfo.
             let mountpoint = std::fs::canonicalize(&mountpoint).unwrap_or(mountpoint);
             signals::install(mountpoint.clone());
@@ -123,7 +138,11 @@ fn main() {
                 allow_other,
             })
         }
-        Cmd::Recover { file, out_dir, conn } => recover(&file, &out_dir, &conn),
+        Cmd::Recover {
+            file,
+            out_dir,
+            conn,
+        } => recover(&file, &out_dir, &conn),
     };
     std::process::exit(code);
 }
@@ -140,23 +159,32 @@ fn recover(file: &Path, out: &Path, conn: &Conn) -> i32 {
     };
     let norm = |z: &str| z.trim_end_matches('.').to_ascii_lowercase();
     if norm(&f.zone) != norm(&conn.zone) {
-        eprintln!("dnsfs: {} belongs to zone {}, not {}", file.display(), f.zone, conn.zone);
+        eprintln!(
+            "dnsfs: {} belongs to zone {}, not {}",
+            file.display(),
+            f.zone,
+            conn.zone
+        );
         return 1;
     }
     let key = match std::fs::read_to_string(&conn.key_file) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("dnsfs: cannot read key file {}: {e}", conn.key_file.display());
+            eprintln!(
+                "dnsfs: cannot read key file {}: {e}",
+                conn.key_file.display()
+            );
             return 1;
         }
     };
-    let client = match parse_key_file(&key).and_then(|k| DnsClient::new(&conn.server, &conn.zone, k)) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("dnsfs: {e}");
-            return 1;
-        }
-    };
+    let client =
+        match parse_key_file(&key).and_then(|k| DnsClient::new(&conn.server, &conn.zone, k)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("dnsfs: {e}");
+                return 1;
+            }
+        };
     match recovery::extract(&f, &client, out) {
         Ok(()) => {
             eprintln!("dnsfs: extracted {} to {}", file.display(), out.display());
@@ -201,7 +229,11 @@ mod signals {
             if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
                 continue;
             }
-            let name = if sig == libc::SIGINT { "SIGINT" } else { "SIGTERM" };
+            let name = if sig == libc::SIGINT {
+                "SIGINT"
+            } else {
+                "SIGTERM"
+            };
             if requested {
                 eprintln!("dnsfs: {name} again: exiting without a clean unmount; unsaved changes are lost");
                 let _ = fusermount(&["-uz"], mountpoint);
@@ -238,7 +270,9 @@ mod signals {
 
     /// True if a FUSE filesystem is mounted at `mountpoint` (/proc/self/mountinfo).
     fn is_mounted(mountpoint: &Path) -> bool {
-        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else { return true };
+        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return true;
+        };
         let want = mountpoint.to_string_lossy();
         info.lines().any(|l| {
             let f: Vec<&str> = l.split(' ').collect();
@@ -253,7 +287,10 @@ mod signals {
         let mut out = Vec::with_capacity(b.len());
         let mut i = 0;
         while i < b.len() {
-            if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            if b[i] == b'\\'
+                && i + 3 < b.len()
+                && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+            {
                 out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
                 i += 4;
             } else {
@@ -300,11 +337,29 @@ mod tests {
         use clap::CommandFactory;
         Cli::command().debug_assert();
         let c = Cli::try_parse_from([
-            "dnsfs-rs", "mount", "/mnt", "--server", "ns:5353", "--zone", "fs.test", "--key-file", "k", "--lease", "3s",
+            "dnsfs-rs",
+            "mount",
+            "/mnt",
+            "--server",
+            "ns:5353",
+            "--zone",
+            "fs.test",
+            "--key-file",
+            "k",
+            "--lease",
+            "3s",
         ])
         .unwrap();
         match c.cmd {
-            Cmd::Mount { flush_interval, lease, read_only, force, allow_other, conn, .. } => {
+            Cmd::Mount {
+                flush_interval,
+                lease,
+                read_only,
+                force,
+                allow_other,
+                conn,
+                ..
+            } => {
                 assert_eq!(flush_interval, Duration::from_secs(5));
                 assert_eq!(lease, Duration::from_secs(3));
                 assert!(!read_only && !force && !allow_other);

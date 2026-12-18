@@ -25,7 +25,10 @@ fn second_acquire_refused() {
         other => panic!("expected Held, got {other:?}"),
     }
     // A stale view (nothing there) loses the race instead.
-    assert!(matches!(acquire(&c, None, Duration::from_secs(60), false), Err(LeaseError::Raced)));
+    assert!(matches!(
+        acquire(&c, None, Duration::from_secs(60), false),
+        Err(LeaseError::Raced)
+    ));
 }
 
 #[test]
@@ -38,7 +41,13 @@ fn takeover_after_expiry() {
     let cur = c.get_txt("_lock").unwrap();
     let b = acquire(&c, cur.as_ref(), Duration::from_secs(60), false).expect("takeover");
     assert_ne!(a.holder, b.holder);
-    assert_eq!(c.get_txt("_lock").unwrap().as_ref().and_then(LockValue::parse), Some(b));
+    assert_eq!(
+        c.get_txt("_lock")
+            .unwrap()
+            .as_ref()
+            .and_then(LockValue::parse),
+        Some(b)
+    );
 }
 
 #[test]
@@ -52,9 +61,18 @@ fn renew_after_takeover_is_lost() {
     assert!(a2.expires >= a.expires);
     let cur = c.get_txt("_lock").unwrap();
     let b = acquire(&c, cur.as_ref(), Duration::from_secs(60), true).expect("forced takeover");
-    assert!(matches!(renew(&c, &a2, Duration::from_secs(60)), Err(LeaseError::Lost)));
+    assert!(matches!(
+        renew(&c, &a2, Duration::from_secs(60)),
+        Err(LeaseError::Lost)
+    ));
     assert!(matches!(release(&c, &a2), Err(LeaseError::Lost)));
-    assert_eq!(c.get_txt("_lock").unwrap().as_ref().and_then(LockValue::parse), Some(b));
+    assert_eq!(
+        c.get_txt("_lock")
+            .unwrap()
+            .as_ref()
+            .and_then(LockValue::parse),
+        Some(b)
+    );
 }
 
 #[test]

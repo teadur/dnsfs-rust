@@ -125,8 +125,8 @@ encoded without the object limit, so unsaved work is kept even if a limit is mis
     `<holder-id>` until `<time>`; use `--read-only`, or `--force` to take it over".
   - `--force` → take over regardless (same prerequisite-on-observed-value update).
   - A prerequisite failure on any of these means someone raced us: refuse the mount.
-- **Renew** every lease/3 (default lease 60 s → every 20 s): replace `_lock` with a new
-  expiry, prerequisite "`_lock` equals our current value".
+- **Renew** every lease/3 (default lease 60 s → every 20 s): replace `_lock` with a new,
+  strictly later expiry, prerequisite "`_lock` equals our current value".
 - **Every commit** carries the prerequisite "`_lock` equals our value" alongside the
   `_root` check, in the same message, so a commit can never land after the lease is lost.
 - **Late-applied updates.** A server may apply an update after the client gave up on
@@ -134,6 +134,13 @@ encoded without the object limit, so unsaved work is kept even if a limit is mis
   `_lock` and `_root` once: a `_lock` with our holder id is a late renewal of ours, and a
   `_root` equal to a root update of ours whose outcome stayed unknown is a late commit;
   both are adopted and the update is resent. Anything else is a lost lease.
+- **Fence after an unknown outcome.** An upload, root update or GC delete whose reply
+  never came may still be applied at any later time, in any order with newer updates (a
+  stale GC delete landing after a re-upload of the same blob would break the committed
+  tree). Before the next upload, commit or GC the mount renews the lease and waits for the
+  confirmation. Renewals always raise the expiry, so `_lock` then holds a value no pending
+  update requires: none of them can apply any more. The mount then re-reads `_root` once
+  to settle pending root updates for good (adopt one that landed, drop the rest).
 - **Lost lease** (renew/commit prerequisite fails and the re-read shows another writer,
   or renewals keep failing until our own expiry passes): the mount turns read-only (writes return `EROFS`), and any unsaved
   changes go to the recovery file (below). Never overwrite.

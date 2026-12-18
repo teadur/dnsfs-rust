@@ -24,8 +24,8 @@ use crate::dns::{pack_ops, DnsClient, DnsError, Op, Prereq, Txt, Update};
 use crate::lease::{self, held_prereq, LeaseError, LockValue};
 use crate::recovery::RecoveryFile;
 use crate::store::{
-    encode_object, join_txt, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore, Hash, Kind,
-    Meta, Object, Snapshot, StoreError,
+    encode_object, join_txt, parse_record_name, record_name, split_txt, Blob, BlobId, BlobStore,
+    Hash, Kind, Meta, Object, Snapshot, StoreError,
 };
 
 pub const ROOT: &str = "_root";
@@ -44,7 +44,11 @@ pub struct RootValue {
 
 impl RootValue {
     pub fn to_txt(&self) -> Txt {
-        vec![MAGIC.as_bytes().to_vec(), self.root.as_bytes().to_vec(), self.generation.to_string().into_bytes()]
+        vec![
+            MAGIC.as_bytes().to_vec(),
+            self.root.as_bytes().to_vec(),
+            self.generation.to_string().into_bytes(),
+        ]
     }
 
     pub fn parse(t: &Txt) -> Option<Self> {
@@ -63,7 +67,10 @@ impl RootValue {
         if gen.is_empty() || !gen.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        Some(RootValue { root: root.to_string(), generation: gen.parse().ok()? })
+        Some(RootValue {
+            root: root.to_string(),
+            generation: gen.parse().ok()?,
+        })
     }
 }
 
@@ -95,7 +102,9 @@ impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CommitError::ReadOnly => f.write_str("the zone is mounted read-only"),
-            CommitError::LeaseLost => f.write_str("the write lease was lost; the zone is read-only now"),
+            CommitError::LeaseLost => {
+                f.write_str("the write lease was lost; the zone is read-only now")
+            }
             CommitError::Dns(e) => write!(f, "commit failed: {e}"),
             CommitError::Io(e) => write!(f, "recovery file error: {e}"),
         }
@@ -206,13 +215,24 @@ pub struct Backend {
     /// `_root` values we sent whose outcome is unknown (the update errored).
     /// The server may still apply one late, so a `_root` equal to one of
     /// these is ours. Cleared once a commit is confirmed (older updates
-    /// required an older `_root` and can no longer apply).
+    /// required an older `_root` and can no longer apply) or a fence settles
+    /// them. Non-empty implies `fence_needed`.
     pub unconfirmed: Vec<RootValue>,
+    /// An update carrying our `_lock` value as a prerequisite (an upload, a
+    /// root update, a GC delete) ended with an unknown outcome, so the server
+    /// may still apply it at any later time, in any order with our newer
+    /// updates. A stale GC delete landing after a re-upload of the same blob
+    /// would destroy committed data. Before the next upload, commit or GC we
+    /// therefore renew the lease (confirmed): `_lock` then holds a value no
+    /// pending update requires, so none of them can apply any more.
+    pub fence_needed: bool,
     ttl: Duration,
 }
 
 fn now_pair() -> (i64, u32) {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     (d.as_secs() as i64, d.subsec_nanos())
 }
 
@@ -221,21 +241,46 @@ pub fn empty_root_blob() -> Result<Blob, StoreError> {
     // SAFETY: getuid/getgid have no preconditions and cannot fail.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let t = now_pair();
-    let meta = Meta { mode: 0o755, uid, gid, atime: t, mtime: t, ctime: t };
-    encode_object(&Object::Dir { v: 1, meta, entries: Default::default() })
+    let meta = Meta {
+        mode: 0o755,
+        uid,
+        gid,
+        atime: t,
+        mtime: t,
+        ctime: t,
+    };
+    encode_object(&Object::Dir {
+        v: 1,
+        meta,
+        entries: Default::default(),
+    })
 }
 
 /// One `AddTxt` per blob (object TTL).
 pub fn upload_op(b: &Blob) -> Op {
-    Op::AddTxt { name: record_name(&b.id), value: split_txt(&b.bytes), ttl: OBJECT_TTL }
+    Op::AddTxt {
+        name: record_name(&b.id),
+        value: split_txt(&b.bytes),
+        ttl: OBJECT_TTL,
+    }
 }
 
 /// What GC may delete: `known − reachable`, never the committed root object.
 /// Sorted for deterministic batching.
-pub fn gc_candidates(known: &HashSet<BlobId>, reachable: &HashSet<BlobId>, committed: Option<&RootValue>) -> Vec<BlobId> {
-    let root_id = committed.map(|c| BlobId { kind: Kind::Node, hash: c.root.clone() });
-    let mut v: Vec<BlobId> =
-        known.iter().filter(|id| !reachable.contains(id) && Some(*id) != root_id.as_ref()).cloned().collect();
+pub fn gc_candidates(
+    known: &HashSet<BlobId>,
+    reachable: &HashSet<BlobId>,
+    committed: Option<&RootValue>,
+) -> Vec<BlobId> {
+    let root_id = committed.map(|c| BlobId {
+        kind: Kind::Node,
+        hash: c.root.clone(),
+    });
+    let mut v: Vec<BlobId> = known
+        .iter()
+        .filter(|id| !reachable.contains(id) && Some(*id) != root_id.as_ref())
+        .cloned()
+        .collect();
     v.sort();
     v
 }
@@ -247,7 +292,11 @@ fn outcome_unknown(e: &DnsError) -> bool {
 
 /// Attempts (and the pause before each retry) when re-reading `_root`/`_lock`
 /// to reconcile with the zone after an unknown outcome or a failed prerequisite.
-const REREAD_BACKOFF: [Duration; 3] = [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(300)];
+const REREAD_BACKOFF: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+];
 
 fn get_txt_retrying(c: &DnsClient, name: &str) -> Result<Option<Txt>, DnsError> {
     let mut last = None;
@@ -270,7 +319,9 @@ fn get_txt_retrying(c: &DnsClient, name: &str) -> Result<Option<Txt>, DnsError> 
 /// simulate a crash between upload and commit. Read once per process.
 fn abort_before_commit() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("DNSFS_TEST_ABORT_BEFORE_COMMIT").is_some_and(|v| v == "1"))
+    *FLAG.get_or_init(|| {
+        std::env::var_os("DNSFS_TEST_ABORT_BEFORE_COMMIT").is_some_and(|v| v == "1")
+    })
 }
 
 impl Backend {
@@ -282,7 +333,12 @@ impl Backend {
     /// can commit (its writes carry "`_lock` equals its lease"), so the
     /// `_root` and blobs we list are current and mount-time GC cannot delete
     /// the objects of a commit that landed while we were opening.
-    pub fn open(client: DnsClient, zone: &str, access: Access, lease_ttl: Duration) -> Result<(Backend, Hash, BlobStore), MountError> {
+    pub fn open(
+        client: DnsClient,
+        zone: &str,
+        access: Access,
+        lease_ttl: Duration,
+    ) -> Result<(Backend, Hash, BlobStore), MountError> {
         Self::open_with_hook(client, zone, access, lease_ttl, || {})
     }
 
@@ -318,10 +374,15 @@ impl Backend {
             known: HashSet::new(),
             committed: None,
             lease,
-            state: if matches!(access, Access::ReadOnly) { State::ReadOnly } else { State::Writable },
+            state: if matches!(access, Access::ReadOnly) {
+                State::ReadOnly
+            } else {
+                State::Writable
+            },
             zone: zone.to_string(),
             uncommitted: HashMap::new(),
             unconfirmed: Vec::new(),
+            fence_needed: false,
             ttl: lease_ttl,
         };
         let listed = b.list();
@@ -338,7 +399,9 @@ impl Backend {
 
         match access {
             Access::ReadOnly => {
-                let Some(c) = &b.committed else { return Err(MountError::EmptyReadOnly) };
+                let Some(c) = &b.committed else {
+                    return Err(MountError::EmptyReadOnly);
+                };
                 let root = c.root.clone();
                 Ok((b, root, store))
             }
@@ -352,7 +415,11 @@ impl Backend {
                         return Err(e);
                     }
                 }
-                let root = b.committed.as_ref().map(|c| c.root.clone()).expect("committed after mkfs");
+                let root = b
+                    .committed
+                    .as_ref()
+                    .map(|c| c.root.clone())
+                    .expect("committed after mkfs");
                 Ok((b, root, store))
             }
         }
@@ -365,10 +432,9 @@ impl Backend {
         for (name, txt) in listing {
             match name.as_str() {
                 ROOT => {
-                    self.committed = Some(
-                        RootValue::parse(&txt)
-                            .ok_or_else(|| StoreError::Decode(format!("unparseable _root value {txt:?}")))?,
-                    )
+                    self.committed = Some(RootValue::parse(&txt).ok_or_else(|| {
+                        StoreError::Decode(format!("unparseable _root value {txt:?}"))
+                    })?)
                 }
                 LOCK => {}
                 _ => match parse_record_name(&name) {
@@ -431,7 +497,10 @@ impl Backend {
         match lock.as_ref().and_then(LockValue::parse) {
             Some(l) if l.holder == held.holder => {
                 if l != held {
-                    info!("a lease renewal applied late; the lease now runs until unix time {}", l.expires);
+                    info!(
+                        "a lease renewal applied late; the lease now runs until unix time {}",
+                        l.expires
+                    );
                     self.lease = Some(l);
                 }
             }
@@ -443,12 +512,44 @@ impl Backend {
                 Some(r) if self.unconfirmed.contains(&r) => {
                     info!("an earlier commit (generation {}) did land", r.generation);
                     self.committed = Some(r);
+                    // Any of them that did not land required an older `_root`.
+                    // (`uncommitted` is kept: it may hold uploads for the
+                    // snapshot being committed now; `recovery_file` filters it.)
                     self.unconfirmed.clear();
-                    self.uncommitted.clear();
                 }
                 _ => return Err(self.lease_lost()),
             }
         }
+        Ok(())
+    }
+
+    /// If an update of ours has an unknown outcome, renew the lease first
+    /// (see `fence_needed`). Afterwards no such update can apply any more.
+    fn fence(&mut self) -> Result<(), CommitError> {
+        if self.fence_needed {
+            info!("renewing the lease to cut off updates whose outcome is unknown");
+            self.renew_lease()?;
+        }
+        Ok(())
+    }
+
+    /// After a confirmed renewal while `fence_needed`: every update we sent
+    /// before has either been applied or never will be. Settle `_root`
+    /// against `unconfirmed` for good.
+    fn settle_after_fence(&mut self) -> Result<(), CommitError> {
+        let root = get_txt_retrying(&self.client, ROOT).map_err(CommitError::Dns)?;
+        let root = root.as_ref().and_then(RootValue::parse);
+        if root != self.committed {
+            match root {
+                Some(r) if self.unconfirmed.contains(&r) => {
+                    info!("an earlier commit (generation {}) did land", r.generation);
+                    self.committed = Some(r);
+                }
+                _ => return Err(self.lease_lost()),
+            }
+        }
+        self.unconfirmed.clear();
+        self.fence_needed = false;
         Ok(())
     }
 
@@ -466,7 +567,12 @@ impl Backend {
                     reconciled = true;
                 }
                 Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
-                Err(e) => return Err(CommitError::Dns(e)),
+                Err(e) => {
+                    if outcome_unknown(&e) {
+                        self.fence_needed = true;
+                    }
+                    return Err(CommitError::Dns(e));
+                }
             }
         }
     }
@@ -479,6 +585,7 @@ impl Backend {
     /// them and against our own late renewals before it counts as LeaseLost.
     pub fn commit(&mut self, snap: &Snapshot) -> Result<(), CommitError> {
         self.writable()?;
+        self.fence()?;
 
         // 1. Objects. Only ids confirmed uploaded (Ok) are added to `known`;
         //    on an unknown outcome a later retry re-uploads them (same name,
@@ -493,9 +600,17 @@ impl Backend {
         let ops: Vec<Op> = blobs.iter().map(upload_op).collect();
         let sizing_lock = held_prereq(self.writable()?);
         let mut done = 0;
-        for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&sizing_lock)) {
+        for batch in pack_ops(
+            ops,
+            MAX_WIRE,
+            &self.zone,
+            std::slice::from_ref(&sizing_lock),
+        ) {
             let n = batch.len();
-            self.update_held(|lock| Update { prereqs: vec![lock], ops: batch.clone() })?;
+            self.update_held(|lock| Update {
+                prereqs: vec![lock],
+                ops: batch.clone(),
+            })?;
             for b in &blobs[done..done + n] {
                 self.known.insert(b.id.clone());
                 self.uncommitted.insert(b.id.clone(), b.bytes.clone());
@@ -506,24 +621,38 @@ impl Backend {
         // 2. The commit pointer.
         let mut reconciled = false;
         let new = loop {
-            if self.committed.as_ref().is_some_and(|c| c.root == snap.root) {
-                // Nothing changed (or a late-applied commit of this very tree
-                // was adopted); anything uploaded is part of it or garbage.
+            // Nothing changed (or a late-applied commit of this very tree was
+            // adopted); anything uploaded is part of it or garbage. Only while
+            // no root update of ours is pending: otherwise one could still
+            // land and replace this tree (the fence above settles them, so
+            // this holds; if not, committing a new generation is still right).
+            if self.unconfirmed.is_empty()
+                && self.committed.as_ref().is_some_and(|c| c.root == snap.root)
+            {
                 self.uncommitted.clear();
-                self.unconfirmed.clear();
                 return Ok(());
             }
             let generation = self.committed.as_ref().map_or(1, |c| c.generation + 1);
-            let new = RootValue { root: snap.root.clone(), generation };
+            let new = RootValue {
+                root: snap.root.clone(),
+                generation,
+            };
             let root_prereq = match &self.committed {
-                Some(c) => Prereq::TxtEquals { name: ROOT.into(), value: c.to_txt() },
+                Some(c) => Prereq::TxtEquals {
+                    name: ROOT.into(),
+                    value: c.to_txt(),
+                },
                 None => Prereq::Absent { name: ROOT.into() },
             };
             let u = Update {
                 prereqs: vec![root_prereq, held_prereq(self.writable()?)],
                 ops: vec![
                     Op::DeleteRrset { name: ROOT.into() },
-                    Op::AddTxt { name: ROOT.into(), value: new.to_txt(), ttl: ROOT_TTL },
+                    Op::AddTxt {
+                        name: ROOT.into(),
+                        value: new.to_txt(),
+                        ttl: ROOT_TTL,
+                    },
                 ],
             };
             if abort_before_commit() {
@@ -540,8 +669,11 @@ impl Backend {
                     // The server may have applied it, or may still apply it
                     // later: remember it until a commit is confirmed.
                     self.unconfirmed.push(new.clone());
+                    self.fence_needed = true;
                     match get_txt_retrying(&self.client, ROOT) {
-                        Ok(cur) if cur.as_ref().and_then(RootValue::parse).as_ref() == Some(&new) => {
+                        Ok(cur)
+                            if cur.as_ref().and_then(RootValue::parse).as_ref() == Some(&new) =>
+                        {
                             info!("commit outcome was unknown ({e}) but _root shows it landed");
                             break new;
                         }
@@ -579,11 +711,17 @@ impl Backend {
                 blobs.push(b.clone());
             }
         }
-        let mut extra: Vec<&BlobId> =
-            snap.reachable.iter().filter(|id| self.uncommitted.contains_key(*id) && !seen.contains(*id)).collect();
+        let mut extra: Vec<&BlobId> = snap
+            .reachable
+            .iter()
+            .filter(|id| self.uncommitted.contains_key(*id) && !seen.contains(*id))
+            .collect();
         extra.sort();
         for id in extra {
-            blobs.push(Blob { id: id.clone(), bytes: self.uncommitted[id].clone() });
+            blobs.push(Blob {
+                id: id.clone(),
+                bytes: self.uncommitted[id].clone(),
+            });
         }
         let blobs = blobs
             .into_iter()
@@ -596,7 +734,12 @@ impl Backend {
                 (b.id, s)
             })
             .collect();
-        RecoveryFile { zone: self.zone.clone(), base_root: self.committed.clone(), new_root: snap.root.clone(), blobs }
+        RecoveryFile {
+            zone: self.zone.clone(),
+            base_root: self.committed.clone(),
+            new_root: snap.root.clone(),
+            blobs,
+        }
     }
 
     /// Delete the blobs in `known − reachable`. `reachable` must be the set of
@@ -605,28 +748,47 @@ impl Backend {
     /// are not blob names (they are never in `known`). Returns the number of
     /// records deleted.
     pub fn gc(&mut self, reachable: &HashSet<BlobId>) -> Result<usize, CommitError> {
-        let held = self.writable()?.clone();
-        if !self.unconfirmed.is_empty() {
-            // A commit we sent may yet land, so we cannot know whether
-            // `reachable` covers the committed root. Skip until one confirms.
-            warn!("skipping GC: the outcome of an earlier commit is still unknown");
+        self.writable()?;
+        let committed = self.committed.clone();
+        self.fence()?;
+        if self.committed != committed {
+            // The fence found that an earlier commit of ours landed late:
+            // `reachable` describes an older tree. Skip; the caller's next
+            // GC uses the right one.
+            warn!("skipping GC: the committed root changed");
             return Ok(0);
         }
-        let sizing_lock = held_prereq(&held);
+        debug_assert!(
+            self.unconfirmed.is_empty(),
+            "fence settles unconfirmed commits"
+        );
+        let sizing_lock = held_prereq(self.writable()?);
         let ids = gc_candidates(&self.known, reachable, self.committed.as_ref());
         if ids.is_empty() {
             return Ok(0);
         }
-        let ops: Vec<Op> = ids.iter().map(|id| Op::DeleteRrset { name: record_name(id) }).collect();
-        let committed = self.committed.clone();
+        let ops: Vec<Op> = ids
+            .iter()
+            .map(|id| Op::DeleteRrset {
+                name: record_name(id),
+            })
+            .collect();
         let mut done = 0;
         let mut reconciled = false;
-        for batch in pack_ops(ops, MAX_WIRE, &self.zone, std::slice::from_ref(&sizing_lock)) {
+        for batch in pack_ops(
+            ops,
+            MAX_WIRE,
+            &self.zone,
+            std::slice::from_ref(&sizing_lock),
+        ) {
             let n = batch.len();
             let attempted = ids[done..done + n].to_vec();
             loop {
                 let lock = held_prereq(self.writable()?);
-                match self.client.update(&Update { prereqs: vec![lock], ops: batch.clone() }) {
+                match self.client.update(&Update {
+                    prereqs: vec![lock],
+                    ops: batch.clone(),
+                }) {
                     Ok(()) => {
                         for id in &attempted {
                             self.known.remove(id);
@@ -635,13 +797,11 @@ impl Backend {
                         break;
                     }
                     Err(DnsError::PrereqFailed) if !reconciled => {
-                        // Perhaps a renewal of ours applied late.
+                        // Perhaps a renewal of ours applied late. (With no
+                        // unconfirmed commit, reconcile cannot change
+                        // `committed`: `reachable` stays valid.)
                         self.reconcile()?;
                         reconciled = true;
-                        if self.committed != committed {
-                            warn!("stopping GC: the committed root changed");
-                            return Ok(done);
-                        }
                     }
                     Err(DnsError::PrereqFailed) => return Err(self.lease_lost()),
                     Err(e) => {
@@ -658,6 +818,9 @@ impl Backend {
                             for id in &attempted {
                                 self.known.remove(id);
                             }
+                            // And the deletes may still land later, after a
+                            // re-upload of one of them: fence before writing.
+                            self.fence_needed = true;
                         }
                         return Err(CommitError::Dns(e));
                     }
@@ -680,6 +843,9 @@ impl Backend {
             match lease::renew(&self.client, &held, self.ttl) {
                 Ok(v) => {
                     self.lease = Some(v);
+                    if self.fence_needed {
+                        self.settle_after_fence()?;
+                    }
                     return Ok(());
                 }
                 Err(LeaseError::Dns(e)) => return Err(CommitError::Dns(e)),
@@ -694,12 +860,23 @@ impl Backend {
 
     /// Release the lease, if held. The backend is read-only afterwards.
     pub fn close(&mut self) -> Result<(), CommitError> {
-        let Some(held) = self.lease.clone() else { return Ok(()) };
+        let Some(held) = self.lease.clone() else {
+            return Ok(());
+        };
         let mut r = lease::release(&self.client, &held);
-        if matches!(r, Err(LeaseError::Lost)) && self.state == State::Writable && self.reconcile().is_ok() {
-            // A renewal of ours applied late: release the value it left.
-            if let Some(held) = self.lease.clone() {
-                r = lease::release(&self.client, &held);
+        if matches!(r, Err(LeaseError::Lost)) {
+            // A renewal of ours may have applied late (also after we gave the
+            // lease up as lost): release the value it left, or the next mount
+            // is refused until it expires.
+            match get_txt_retrying(&self.client, LOCK) {
+                Ok(cur) => match cur.as_ref().and_then(LockValue::parse) {
+                    Some(l) if l.holder == held.holder => {
+                        info!("a lease renewal applied late; releasing it");
+                        r = lease::release(&self.client, &l);
+                    }
+                    _ => {}
+                },
+                Err(e) => warn!("re-reading _lock: {e}"),
             }
         }
         match r {
@@ -733,9 +910,19 @@ mod tests {
 
     #[test]
     fn root_value_roundtrip() {
-        let v = RootValue { root: "0123456789abcdef0123456789abcdef".into(), generation: 42 };
+        let v = RootValue {
+            root: "0123456789abcdef0123456789abcdef".into(),
+            generation: 42,
+        };
         let t = v.to_txt();
-        assert_eq!(t, vec![b"dnsfs1".to_vec(), v.root.as_bytes().to_vec(), b"42".to_vec()]);
+        assert_eq!(
+            t,
+            vec![
+                b"dnsfs1".to_vec(),
+                v.root.as_bytes().to_vec(),
+                b"42".to_vec()
+            ]
+        );
         assert_eq!(RootValue::parse(&t), Some(v));
     }
 
@@ -753,11 +940,24 @@ mod tests {
 
     #[test]
     fn gc_candidates_excludes_reachable_and_root() {
-        let id = |k, s: &str| BlobId { kind: k, hash: hash_bytes(s.as_bytes()) };
-        let (a, b, r) = (id(Kind::Data, "a"), id(Kind::Node, "b"), id(Kind::Node, "r"));
+        let id = |k, s: &str| BlobId {
+            kind: k,
+            hash: hash_bytes(s.as_bytes()),
+        };
+        let (a, b, r) = (
+            id(Kind::Data, "a"),
+            id(Kind::Node, "b"),
+            id(Kind::Node, "r"),
+        );
         let known = HashSet::from([a.clone(), b.clone(), r.clone()]);
-        let committed = RootValue { root: r.hash.clone(), generation: 3 };
-        assert_eq!(gc_candidates(&known, &HashSet::from([b.clone()]), Some(&committed)), vec![a.clone()]);
+        let committed = RootValue {
+            root: r.hash.clone(),
+            generation: 3,
+        };
+        assert_eq!(
+            gc_candidates(&known, &HashSet::from([b.clone()]), Some(&committed)),
+            vec![a.clone()]
+        );
         assert_eq!(gc_candidates(&known, &HashSet::new(), None).len(), 3);
     }
 
@@ -769,12 +969,16 @@ mod tests {
         Backend {
             client: DnsClient::new("127.0.0.1:9", "fs.test.", key).unwrap(),
             known: HashSet::new(),
-            committed: Some(RootValue { root: hash_bytes(b"base"), generation: 4 }),
+            committed: Some(RootValue {
+                root: hash_bytes(b"base"),
+                generation: 4,
+            }),
             lease: None,
             state: State::LeaseLost,
             zone: "fs.test.".into(),
             uncommitted: HashMap::new(),
             unconfirmed: Vec::new(),
+            fence_needed: false,
             ttl: Duration::from_secs(60),
         }
     }
