@@ -576,6 +576,9 @@ impl TreeFilesystem {
         }
         let block_size = self.block_size;
         let f = self.file_mut(ino)?;
+        if data.is_empty() {
+            return Ok(0); // no extension, no mtime change, nothing to commit
+        }
         let (offset, end) = (offset as usize, end as usize);
         if f.data.len() < end {
             f.data.resize(end, 0);
@@ -609,9 +612,10 @@ impl TreeFilesystem {
 
     /// chmod/chown/truncate/utimes. Only the owner (or root) may change mode,
     /// group or set explicit times; only root may change the owner; size and
-    /// "now" times need write permission (or ownership, for times).
+    /// "now" times need write permission (or ownership, for times). A size
+    /// change through a write file handle `fh` (ftruncate) is always allowed.
     pub fn op_setattr(&mut self, ino: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>,
-                      atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, req_uid: u32, req_gid: u32) -> Result<FileAttr, c_int> {
+                      atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, fh: Option<u64>, req_uid: u32, req_gid: u32) -> Result<FileAttr, c_int> {
         let a = self.op_getattr(ino)?;
         let owner = req_uid == 0 || req_uid == a.uid;
         let writer = self.can_write(&a, req_uid, req_gid);
@@ -629,7 +633,9 @@ impl TreeFilesystem {
             }
         }
         if let Some(s) = size {
-            if !writer {
+            // ftruncate(2) on a descriptor opened for writing needs no permission check.
+            let write_fh = fh.is_some_and(|f| f & FILE_HANDLE_WRITE_BIT != 0);
+            if !writer && !write_fh {
                 return Err(EACCES);
             }
             self.op_truncate(ino, s)?;
@@ -1265,7 +1271,7 @@ mod tests {
         check(&fs, &[f, b, a, 1], "truncate");
 
         let (mut fs, a, b, f, _) = setup();
-        fs.op_setattr(f, Some(0o600), None, None, None, None, None, 1000, 1000).unwrap();
+        fs.op_setattr(f, Some(0o600), None, None, None, None, None, None, 1000, 1000).unwrap();
         check(&fs, &[f, b, a, 1], "chmod");
 
         let (mut fs, a, b, _, _) = setup();
@@ -1314,6 +1320,33 @@ mod tests {
         assert!(fs.op_mkdir(1, OsStr::new("f"), 0o755, 0, 1000, 1000).is_err());
         assert!(fs.op_rmdir(1, OsStr::new("missing"), 1000, 1000).is_err());
         assert!(!fs.is_dirty());
+    }
+
+    #[test]
+    fn zero_length_write_is_noop() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let f = add_file(&mut fs, 1, "f", b"abc", 0o644);
+        fs.snapshot(&HashSet::new()).unwrap();
+        assert_eq!(fs.op_write(f, 100, b""), Ok(0));
+        assert_eq!(data_of(&fs, f), b"abc");
+        assert_eq!(fs.get_inode(f).unwrap().attrs().size, 3);
+        assert!(!fs.is_dirty());
+        let d = add_dir(&mut fs, 1, "d");
+        assert_eq!(fs.op_write(d, 0, b""), Err(libc::EISDIR));
+    }
+
+    #[test]
+    fn ftruncate_on_write_handle_ignores_permission_bits() {
+        let mut fs = TreeFilesystem::empty(1000, 1000);
+        let f = add_file(&mut fs, 1, "ro", b"hello", 0o444);
+        // truncate(2) by path needs write permission
+        assert_eq!(fs.op_setattr(f, None, None, None, Some(1), None, None, None, 1000, 1000).map(|a| a.size), Err(libc::EACCES));
+        let read_fh = fs.new_file_handle(true, false);
+        assert_eq!(fs.op_setattr(f, None, None, None, Some(1), None, None, Some(read_fh), 1000, 1000).map(|a| a.size), Err(libc::EACCES));
+        // ftruncate(2) on an fd opened for writing succeeds
+        let write_fh = fs.new_file_handle(false, true);
+        assert_eq!(fs.op_setattr(f, None, None, None, Some(2), None, None, Some(write_fh), 1000, 1000).map(|a| a.size), Ok(2));
+        assert_eq!(data_of(&fs, f), b"he");
     }
 
     #[test]

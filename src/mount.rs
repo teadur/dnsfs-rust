@@ -71,6 +71,8 @@ pub struct Shared {
     recovery_dir: PathBuf,
     /// The recovery file written for the unsaved changes, if any (written once).
     recovery_written: Option<PathBuf>,
+    /// `DnsFs::shutdown` (destroy) has run: final flush done, lease released.
+    destroyed: bool,
 }
 
 impl Shared {
@@ -84,6 +86,7 @@ impl Shared {
             written: HashSet::new(),
             recovery_dir,
             recovery_written: None,
+            destroyed: false,
         }
     }
 
@@ -376,6 +379,7 @@ impl DnsFs {
         if let Err(e) = sh.backend.close() {
             warn!("releasing the write lease: {e}");
         }
+        sh.destroyed = true;
     }
 }
 
@@ -582,7 +586,7 @@ impl Filesystem for DnsFs {
 
     fn setattr(&mut self, req: &Request, ino: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<u64>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<u32>, reply: ReplyAttr) {
         let r = self.mutate(|sh| {
-            let a: FileAttr = sh.tree.op_setattr(ino, mode, uid, gid, size, atime, mtime, req.uid(), req.gid())?;
+            let a: FileAttr = sh.tree.op_setattr(ino, mode, uid, gid, size, atime, mtime, fh, req.uid(), req.gid())?;
             if let Some(fh) = fh {
                 sh.written.insert(fh);
             }
@@ -612,7 +616,9 @@ impl Filesystem for DnsFs {
 }
 
 /// After `Backend::open`: apply a pending recovery file (writable only, once),
-/// load the tree and run GC. On error the caller should release the lease.
+/// load the tree and run GC. A recovery file that cannot be applied (other
+/// than a conflict) fails the mount and stays in place. On error the caller
+/// should release the lease (`open_and_prepare` does).
 pub fn prepare(backend: &mut Backend, mut root: Hash, mut store: BlobStore, recovery_dir: &Path) -> Result<TreeFilesystem, String> {
     let writable = backend.state == State::Writable;
     if writable {
@@ -635,10 +641,16 @@ pub fn prepare(backend: &mut Backend, mut root: Hash, mut store: BlobStore, reco
                     );
                     eprintln!("dnsfs: recovery file not applied (zone changed); kept as {}", kept.display());
                 }
-                Err(CommitError::LeaseLost) => return Err("lost the write lease while applying a recovery file".into()),
                 Err(e) => {
-                    warn!("could not apply recovery file {}: {e}", path.display());
-                    eprintln!("dnsfs: could not apply recovery file {}: {e}", path.display());
+                    // Never serve (and later commit) the pre-recovery tree: an
+                    // uncertain apply commit would be settled by the first
+                    // flush and then overwritten, reverting the recovered changes.
+                    let msg = format!(
+                        "recovery file {} could not be applied: {e}; it is kept, retry the mount",
+                        path.display()
+                    );
+                    error!("{msg}");
+                    return Err(msg);
                 }
             }
         }
@@ -659,6 +671,20 @@ pub fn prepare(backend: &mut Backend, mut root: Hash, mut store: BlobStore, reco
     Ok(tree)
 }
 
+/// `Backend::open` + `prepare`. If `prepare` fails the lease is released.
+pub fn open_and_prepare(client: DnsClient, zone: &str, access: Access, lease: Duration, dir: PathBuf) -> Result<Shared, String> {
+    let (mut backend, root, store) = Backend::open(client, zone, access, lease).map_err(|e| e.to_string())?;
+    match prepare(&mut backend, root, store, &dir) {
+        Ok(tree) => Ok(Shared::new(tree, backend, dir)),
+        Err(e) => {
+            if let Err(ce) = backend.close() {
+                warn!("releasing the write lease: {ce}");
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Mount and serve until unmounted. Returns the process exit code.
 pub fn run_mount(opts: MountOptions) -> i32 {
     let key_text = match std::fs::read_to_string(&opts.key_file) {
@@ -676,25 +702,14 @@ pub fn run_mount(opts: MountOptions) -> i32 {
         }
     };
     let access = if opts.read_only { Access::ReadOnly } else { Access::ReadWrite { force: opts.force } };
-    let (mut backend, root, store) = match Backend::open(client, &opts.zone, access, opts.lease) {
-        Ok(x) => x,
+    let shared = match open_and_prepare(client, &opts.zone, access, opts.lease, recovery::recovery_dir()) {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("dnsfs: {e}");
             return 1;
         }
     };
-    let zone = backend.zone.clone();
-    let dir = recovery::recovery_dir();
-    let shared = match prepare(&mut backend, root, store, &dir) {
-        Ok(tree) => Shared::new(tree, backend, dir),
-        Err(e) => {
-            eprintln!("dnsfs: {e}");
-            if let Err(e) = backend.close() {
-                warn!("releasing the write lease: {e}");
-            }
-            return 1;
-        }
-    };
+    let zone = shared.backend.zone.clone();
     let writable = shared.backend.state == State::Writable;
     let shared = Arc::new(Mutex::new(shared));
 
@@ -707,12 +722,18 @@ pub fn run_mount(opts: MountOptions) -> i32 {
     info!("mounting zone {zone} on {}{}", opts.mountpoint.display(), if writable { "" } else { " (read-only)" });
     let fs = DnsFs::new(shared.clone(), opts.flush_interval);
     if let Err(e) = fuser::mount2(fs, &opts.mountpoint, &options) {
+        let mut sh = lock(&shared);
+        if sh.destroyed {
+            // The session ran and `destroy` already flushed and closed.
+            error!("the FUSE session ended with an error: {e}");
+            eprintln!("dnsfs: the FUSE session ended with an error: {e}");
+            return sh.exit_code.max(1);
+        }
         if e.kind() == std::io::ErrorKind::PermissionDenied && opts.allow_other {
             eprintln!("dnsfs: mount failed: {e} (--allow-other needs 'user_allow_other' in /etc/fuse.conf)");
         } else {
             eprintln!("dnsfs: mount failed: {e}");
         }
-        let mut sh = lock(&shared);
         if let Err(e) = sh.backend.close() {
             warn!("releasing the write lease: {e}");
         }
@@ -896,6 +917,39 @@ mod tests {
         sh2.backend.close().unwrap();
     }
 
+    /// A recovery file that cannot be applied (here: an object is missing,
+    /// so the completeness check fails) refuses the mount, releases the lease
+    /// and stays in place.
+    #[test]
+    #[ignore]
+    fn failing_recovery_apply_refuses_mount_and_keeps_file() {
+        reset_zone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sh = mount(false, false, dir.path());
+        let base = sh.backend.committed.clone();
+        sh.backend.close().unwrap();
+        // a tree whose file object is left out of the recovery file
+        let mut t = TreeFilesystem::from_objects(&base.as_ref().unwrap().root, &BlobStore {
+            blobs: client().axfr().unwrap().into_iter()
+                .filter_map(|(n, txt)| dnsfs_rs::store::parse_record_name(&n).map(|id| (id, dnsfs_rs::store::join_txt(&txt))))
+                .collect(),
+        }).unwrap();
+        write_file(&mut t, 1, "f", b"recovered?");
+        let snap = t.snapshot(&HashSet::new()).unwrap();
+        let root_only: Vec<_> = snap.new_blobs.iter().filter(|b| b.id.hash == snap.root).cloned().collect();
+        let f = recovery::RecoveryFile::new(ZONE, base.clone(), snap.root.clone(), &root_only).unwrap();
+        let path = recovery::write(dir.path(), &f).unwrap();
+
+        let r = open_and_prepare(client(), ZONE, Access::ReadWrite { force: false }, LEASE, dir.path().to_path_buf());
+        let err = r.err().expect("mount must be refused");
+        assert!(err.contains(&path.display().to_string()), "message names the file: {err}");
+        assert!(err.contains("it is kept, retry the mount"), "{err}");
+        assert!(path.exists(), "recovery file stays");
+        assert_eq!(recovery::pending(dir.path(), ZONE).as_deref(), Some(path.as_path()));
+        assert!(client().get_txt("_lock").unwrap().is_none(), "lease released");
+        assert_eq!(root_in_zone(), base, "zone unchanged");
+    }
+
     #[test]
     #[ignore]
     fn lease_tick_detects_loss_and_saves() {
@@ -946,6 +1000,7 @@ mod tests {
         let mut fs = DnsFs::new(shared.clone(), Duration::from_secs(5));
         fs.shutdown();
         let sh = lock(&shared);
+        assert!(sh.destroyed);
         assert_eq!(sh.exit_code, 0);
         assert!(!sh.unsaved());
         assert!(sh.backend.lease.is_none());
