@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hickory_proto::op::ResponseCode;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 
@@ -218,6 +219,8 @@ pub struct Backend {
     /// pending update requires, so none of them can apply any more.
     pub fence_needed: bool,
     ttl: Duration,
+    /// The lease was reported to end implausibly late (warn only once).
+    warned_late_expiry: bool,
 }
 
 fn now_pair() -> (i64, u32) {
@@ -249,9 +252,14 @@ pub fn gc_candidates(known: &HashSet<BlobId>, reachable: &HashSet<BlobId>, commi
     v
 }
 
-/// True for errors after which the server may or may not have applied the update.
+/// True for errors after which the server may or may not have applied the
+/// update: all but a failed prerequisite and clear refusals. SERVFAIL counts as
+/// unknown: a proxy or forwarder answers so when it does not learn the real
+/// server's reply. A wrong "unknown" costs one lease renewal; a wrong "not
+/// applied" can lose data.
 fn outcome_unknown(e: &DnsError) -> bool {
-    !matches!(e, DnsError::PrereqFailed | DnsError::Rcode(_))
+    use ResponseCode::{FormErr, NotAuth, NotImp, NotZone, Refused};
+    !matches!(e, DnsError::PrereqFailed | DnsError::Rcode(FormErr | NotAuth | NotImp | NotZone | Refused))
 }
 
 /// Attempts (and the pause before each retry) when re-reading `_root`/`_lock`
@@ -333,6 +341,7 @@ impl Backend {
             unconfirmed: Vec::new(),
             fence_needed: false,
             ttl: lease_ttl,
+            warned_late_expiry: false,
         };
         let listed = b.list();
         run_hook(); // no-op for read-write: it already ran
@@ -734,6 +743,7 @@ impl Backend {
             let held = self.writable()?.clone();
             match lease::renew(&self.client, &held, self.ttl) {
                 Ok(v) => {
+                    self.warn_late_expiry(&v);
                     self.lease = Some(v);
                     if self.fence_needed {
                         self.settle_after_fence()?;
@@ -748,6 +758,20 @@ impl Backend {
                 Err(_) => return Err(self.lease_lost()),
             }
         }
+    }
+
+    /// Renewals never lower the expiry (the fence relies on it), so a lease
+    /// taken while the clock was ahead stays that long. Tell the user once.
+    fn warn_late_expiry(&mut self, v: &LockValue) {
+        let late = v.ends_late_by(self.ttl);
+        if let (Some(secs), false) = (late, self.warned_late_expiry) {
+            warn!(
+                "the write lease on zone {} ends {secs} s later than it should (was this host's clock ahead?); \
+                 if this mount dies without unmounting, the next one needs --force until then",
+                self.zone
+            );
+        }
+        self.warned_late_expiry = late.is_some();
     }
 
     /// Release the lease, if held. The backend is read-only afterwards.
@@ -766,7 +790,8 @@ impl Backend {
                     }
                     _ => {}
                 },
-                Err(e) => warn!("re-reading _lock: {e}"),
+                // Whose lock it is stays unknown: not a lost lease.
+                Err(e) => r = Err(LeaseError::Dns(e)),
             }
         }
         match r {
@@ -828,6 +853,19 @@ mod tests {
         assert_eq!(gc_candidates(&known, &HashSet::new(), None).len(), 3);
     }
 
+    #[test]
+    fn only_clear_refusals_mean_not_applied() {
+        use ResponseCode::*;
+        for rc in [FormErr, NotAuth, NotImp, NotZone, Refused] {
+            assert!(!outcome_unknown(&DnsError::Rcode(rc)), "{rc:?}");
+        }
+        assert!(!outcome_unknown(&DnsError::PrereqFailed));
+        for rc in [ServFail, BADTIME, Unknown(99)] {
+            assert!(outcome_unknown(&DnsError::Rcode(rc)), "{rc:?}");
+        }
+        assert!(outcome_unknown(&DnsError::Io(std::io::ErrorKind::TimedOut.into())));
+    }
+
     fn offline_backend() -> Backend {
         let key = crate::dns::parse_key_file(
             "key \"k\" { algorithm hmac-sha256; secret \"R6P+omujFIP3+/8rPV9e/IcINNXiJPp2DCj2bNelLUk=\"; };",
@@ -844,6 +882,7 @@ mod tests {
             unconfirmed: Vec::new(),
             fence_needed: false,
             ttl: Duration::from_secs(60),
+            warned_late_expiry: false,
         }
     }
 

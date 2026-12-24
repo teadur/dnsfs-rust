@@ -38,6 +38,18 @@ impl LockValue {
         }
         Some(LockValue { holder: s(1)?.to_string(), expires: s(2)?.parse().ok()? })
     }
+
+    /// Seconds by which a lease just renewed for `ttl` ends later than
+    /// `now + ttl`, if that is more than another `ttl`. (Less is normal:
+    /// several renewals within a second each add one.)
+    pub fn ends_late_by(&self, ttl: Duration) -> Option<u64> {
+        late_by(self.expires, unix_now(), ttl)
+    }
+}
+
+fn late_by(expires: u64, now: u64, ttl: Duration) -> Option<u64> {
+    let secs = expires.saturating_sub(expiry(now, ttl));
+    (secs > ttl.as_secs()).then_some(secs)
 }
 
 #[derive(Debug, PartialEq)]
@@ -186,6 +198,15 @@ mod tests {
         let t = lv("a:1:x", 100);
         assert!(matches!(decide(Some(&t), 100, false), Decision::Takeover(ref o) if *o == t));
         assert!(matches!(decide(Some(&t), 200, false), Decision::Takeover(_)));
+    }
+
+    #[test]
+    fn late_expiry_is_noticed() {
+        let ttl = Duration::from_secs(60);
+        assert_eq!(late_by(1_060, 1_000, ttl), None);
+        assert_eq!(late_by(1_120, 1_000, ttl), None);
+        assert_eq!(late_by(1_121, 1_000, ttl), Some(61));
+        assert_eq!(late_by(900, 1_000, ttl), None);
     }
 
     #[test]

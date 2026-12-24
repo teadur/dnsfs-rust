@@ -147,6 +147,11 @@ files, so you can merge by hand. It writes nothing to DNS.
   writable mount is refused until the lease expires (up to the lease length);
   use `--force` to take it over sooner.
 - A crash or `kill -9` loses changes made since the last flush.
+- If the clock was ahead when the lease was taken and is corrected later, the
+  lease keeps its late end (renewals never shorten it). The mount logs a
+  warning. Unmounting still releases the lease, but after a crash the next
+  writable mount needs `--force`. If the server becomes unreachable, the mount
+  also stays writable until that late end; the zone itself stays protected.
 - If the server applies a save late, after the mount already wrote a recovery
   file for the same changes, the next mount reports that file as a conflict
   instead of applying it. Nothing is lost: extract it with `dnsfs-rs recover`.
@@ -163,3 +168,7 @@ Integration and end-to-end tests need Docker (a BIND container on
     scripts/test-dns.sh up
     cargo test -- --ignored --test-threads=1
     scripts/test-dns.sh down
+
+`tests/stress.rs` loses, delays and reorders updates at random and checks that
+the committed tree stays complete. `DNSFS_STRESS_SEEDS=300` runs it for longer
+than the default 40 seeds.

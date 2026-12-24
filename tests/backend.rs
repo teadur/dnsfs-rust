@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use common::{client, key_text, reset_zone, ZONE};
+use common::{client, client_via, forward, is_update, reset_zone, servfail, ZONE};
 use dnsfs_rs::backend::{Access, Backend, CommitError, MountError, RootValue, State};
-use dnsfs_rs::dns::{parse_key_file, DnsClient, DnsError, Op, Update};
+use dnsfs_rs::dns::{DnsClient, DnsError, Op, Update};
 use dnsfs_rs::lease::{held_prereq, LockValue};
 use dnsfs_rs::recovery::{self, Applied, RecoveryFile};
 use dnsfs_rs::store::{
@@ -613,14 +613,7 @@ fn open_racing_a_live_writer_does_not_gc_its_commit() {
 /// A client whose every update fails after it was sent (the connection is
 /// accepted, then closed): the outcome is unknown, as after a timeout.
 fn dead_client() -> DnsClient {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap().to_string();
-    std::thread::spawn(move || {
-        for c in l.incoming() {
-            drop(c);
-        }
-    });
-    DnsClient::new(&addr, ZONE, parse_key_file(&key_text()).unwrap()).unwrap()
+    client_via(|_| None)
 }
 
 /// The deletes of a GC batch whose outcome is unknown may be applied late,
@@ -760,4 +753,117 @@ fn close_after_lease_lost_releases_a_late_renewal() {
     assert_eq!(lock_in_zone(), None);
     let (mut b, _, _) = rw(false);
     b.close().unwrap();
+}
+
+/// A client whose updates are applied but answered with SERVFAIL.
+fn servfail_client() -> DnsClient {
+    client_via(|request| {
+        let reply = forward(request);
+        Some(if is_update(request) { servfail(request) } else { reply })
+    })
+}
+
+/// SERVFAIL does not say whether the update was applied. If the deletes of a
+/// GC batch were, the blobs must be uploaded again when they come back.
+#[test]
+#[ignore]
+fn servfail_after_gc_deletes_is_an_unknown_outcome() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let t1 = T::Dir(vec![("x", T::File(b"content that comes back"))]);
+    a.commit(&snap(&t1, &a.known)).unwrap();
+    let s2 = snap(&T::Dir(vec![]), &a.known);
+    a.commit(&s2).unwrap();
+    let good = std::mem::replace(&mut a.client, servfail_client());
+    assert!(matches!(a.gc(&s2.reachable), Err(CommitError::Dns(_))));
+    a.client = good;
+
+    let s3 = snap(&t1, &a.known);
+    a.commit(&s3).unwrap();
+    let committed = root_in_zone().unwrap();
+    assert_eq!(committed.root, s3.root);
+    reachable_from(&committed.root, &zone_store());
+    a.close().unwrap();
+}
+
+/// A root update that was applied but answered with SERVFAIL is our own
+/// commit, not another writer's.
+#[test]
+#[ignore]
+fn servfail_after_root_update_is_recognised_as_landed() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
+    // The objects are in the zone already: only the root update is sent.
+    upload_raw(&s1.new_blobs);
+    a.known.extend(s1.new_blobs.iter().map(|b| b.id.clone()));
+    let good = std::mem::replace(&mut a.client, servfail_client());
+    a.commit(&s1).expect("re-reading _root shows the commit landed");
+    a.client = good;
+    assert_eq!(a.committed, root_in_zone());
+
+    let s2 = snap(&T::Dir(vec![("two", T::File(b"second"))]), &a.known);
+    a.commit(&s2).unwrap();
+    assert_eq!(a.state, State::Writable);
+    assert_eq!(root_in_zone().unwrap().root, s2.root);
+    a.close().unwrap();
+}
+
+/// Uploads and root updates without a reply require a fence; the fence stays
+/// required until both the renewal and the re-read of `_root` succeeded.
+#[test]
+#[ignore]
+fn fence_is_required_until_it_completes() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let s1 = snap(&T::Dir(vec![("one", T::File(b"first"))]), &a.known);
+    let good = std::mem::replace(&mut a.client, dead_client());
+    assert!(matches!(a.commit(&s1), Err(CommitError::Dns(_))));
+    assert!(a.fence_needed, "an upload without a reply");
+    assert!(a.unconfirmed.is_empty(), "the root update was not sent");
+
+    a.client = good;
+    a.renew_lease().unwrap();
+    assert!(!a.fence_needed);
+
+    upload_raw(&s1.new_blobs);
+    a.known.extend(s1.new_blobs.iter().map(|b| b.id.clone()));
+    let good = std::mem::replace(&mut a.client, dead_client());
+    assert!(matches!(a.commit(&s1), Err(CommitError::Dns(_))));
+    assert!(a.fence_needed, "a root update without a reply");
+    assert_eq!(a.unconfirmed.len(), 1);
+
+    // The renewal itself gets no reply.
+    assert!(matches!(a.commit(&s1), Err(CommitError::Dns(_))));
+    assert!(a.fence_needed);
+
+    // The renewal succeeds, but `_root` cannot be read.
+    a.client = client_via(|request| is_update(request).then(|| forward(request)));
+    assert!(matches!(a.renew_lease(), Err(CommitError::Dns(_))));
+    assert!(a.fence_needed, "not settled yet");
+    assert_eq!(a.unconfirmed.len(), 1);
+    assert_eq!(a.state, State::Writable);
+
+    a.client = good;
+    a.commit(&s1).unwrap();
+    assert!(!a.fence_needed);
+    assert!(a.unconfirmed.is_empty());
+    assert_eq!(root_in_zone().unwrap().root, s1.root);
+    a.close().unwrap();
+}
+
+/// If the release is refused and `_lock` cannot be read, closing cannot tell
+/// whether the lease was lost: that is a DNS error.
+#[test]
+#[ignore]
+fn close_reports_a_failed_reread_as_a_dns_error() {
+    reset_zone(&client());
+    let (mut a, _, _) = rw(false);
+    let held = a.lease.clone().unwrap();
+    set_lock_raw(&LockValue { holder: held.holder, expires: held.expires + 100 });
+    let good = std::mem::replace(&mut a.client, client_via(|request| is_update(request).then(|| forward(request))));
+    assert!(matches!(a.close(), Err(CommitError::Dns(_))));
+    a.client = good;
+    a.close().expect("a later close releases it");
+    assert_eq!(lock_in_zone(), None);
 }

@@ -141,6 +141,10 @@ encoded without the object limit, so unsaved work is kept even if a limit is mis
   confirmation. Renewals always raise the expiry, so `_lock` then holds a value no pending
   update requires: none of them can apply any more. The mount then re-reads `_root` once
   to settle pending root updates for good (adopt one that landed, drop the rest).
+  Only a failed prerequisite and clear refusals (FORMERR, NOTIMP, REFUSED, NOTAUTH,
+  NOTZONE) count as "not applied"; any other error, SERVFAIL included, is an unknown
+  outcome. Because renewals never lower the expiry, a lease taken while the clock was ahead
+  keeps its late end; the mount logs a warning.
 - **Lost lease** (renew/commit prerequisite fails and the re-read shows another writer,
   or renewals keep failing until our own expiry passes): the mount turns read-only (writes return `EROFS`), and any unsaved
   changes go to the recovery file (below). Never overwrite.
